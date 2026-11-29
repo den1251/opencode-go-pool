@@ -145,6 +145,12 @@ function loadQuotaCache(value) {
 function quotaFresh(snapshot, refreshSeconds, now = Date.now()) {
   return snapshot !== undefined && now - snapshot.fetchedAt < refreshSeconds * 1000;
 }
+function isTransientQuotaError(snapshot) {
+  return snapshot.error !== undefined && !/(401|403)/.test(snapshot.error);
+}
+function effectiveQuotaSnapshot(current, attempt) {
+  return current && !isTransientQuotaError(current) && isTransientQuotaError(attempt) ? current : attempt;
+}
 function windows(snapshot) {
   if (!snapshot)
     return [];
@@ -184,8 +190,14 @@ function inCooldown(cooldownUntil, now = Date.now()) {
 async function readQuotaCache(file) {
   return loadQuotaCache(await readJson(file));
 }
-async function writeQuotaCache(file, directory, cache) {
-  await withLock(directory, "quota", () => writeJsonAtomic(file, cache));
+async function writeQuotaCache(file, directory, accountID, snapshot) {
+  if (isTransientQuotaError(snapshot))
+    return;
+  await withLock(directory, "quota", async () => {
+    const current = await readQuotaCache(file);
+    current.accounts[accountID] = snapshot;
+    await writeJsonAtomic(file, current);
+  });
 }
 async function readCooldowns(file) {
   const value = await readJson(file);
@@ -297,6 +309,7 @@ var DEFAULT_UPSTREAM = "https://opencode.ai";
 function settings(options) {
   return {
     owner: options?.owner,
+    strategy: options?.strategy === "earliest-reset" ? "earliest-reset" : "sticky",
     switchAtPercent: clamp(options?.switchAtPercent ?? 100, 1, 100),
     refreshSeconds: Math.max(1, options?.refreshSeconds ?? 60),
     dashboard: options?.dashboard ?? false,
@@ -1024,9 +1037,320 @@ async function selectAccount(input) {
   return { account: undefined, previousID, changed: false, reason: "exhausted", nextReset: earliest };
 }
 
+// src/rotation.ts
+var STALE_SNAPSHOT_MS = 15 * 60000;
+var TIE_KEEP_ACTIVE_PP = 1;
+var MAX_TRANSITION_PROBES = 2;
+function ageValid(fetchedAt, now) {
+  return Number.isFinite(fetchedAt) && Number.isFinite(now - fetchedAt) && fetchedAt <= now;
+}
+function rankFresh(snapshot, now) {
+  if (!snapshot || snapshot.error !== undefined)
+    return false;
+  if (!ageValid(snapshot.fetchedAt, now))
+    return false;
+  if (now - snapshot.fetchedAt >= STALE_SNAPSHOT_MS)
+    return false;
+  const monthly = snapshot.monthly;
+  if (!monthly)
+    return false;
+  if (!Number.isFinite(monthly.percent))
+    return false;
+  if (monthly.resetsAt === null || !Number.isFinite(monthly.resetsAt))
+    return false;
+  return monthly.resetsAt > now;
+}
+function probeStale(snapshot, now) {
+  return snapshot !== undefined && ageValid(snapshot.fetchedAt, now) && now - snapshot.fetchedAt >= STALE_SNAPSHOT_MS;
+}
+function classify(snapshot, now) {
+  if (!snapshot)
+    return "missing";
+  if (snapshot.error !== undefined)
+    return "error";
+  if (!ageValid(snapshot.fetchedAt, now) || now - snapshot.fetchedAt >= STALE_SNAPSHOT_MS)
+    return "stale";
+  const monthly = snapshot.monthly;
+  if (!monthly)
+    return "missing";
+  if (monthly.resetsAt === null || !Number.isFinite(monthly.resetsAt))
+    return "missing";
+  if (!Number.isFinite(monthly.percent))
+    return "missing";
+  if (monthly.resetsAt <= now)
+    return "reset-passed";
+  return "quota";
+}
+function finiteDeadline(snapshot) {
+  if (!snapshot || snapshot.error !== undefined)
+    return null;
+  const deadline = snapshot.monthly?.resetsAt;
+  return deadline !== undefined && deadline !== null && Number.isFinite(deadline) ? deadline : null;
+}
+function hasElapsedWindow(snapshot, now) {
+  if (!snapshot || snapshot.error !== undefined)
+    return false;
+  for (const window of [snapshot.rolling, snapshot.weekly, snapshot.monthly]) {
+    if (!window)
+      continue;
+    if (window.resetsAt !== null && Number.isFinite(window.resetsAt) && window.resetsAt <= now)
+      return true;
+  }
+  return false;
+}
+function rankKey(account, snapshot, index, now) {
+  const source = classify(snapshot, now);
+  const monthly = source === "error" ? undefined : snapshot?.monthly;
+  const deadline = monthly?.resetsAt;
+  const monthlyResetAt = deadline !== undefined && deadline !== null && Number.isFinite(deadline) ? deadline : null;
+  const remaining = monthly && Number.isFinite(monthly.percent) ? 100 - monthly.percent : null;
+  return { account, snapshot, monthlyResetAt, remaining, position: index, source };
+}
+function rotationCandidates(input) {
+  return orderedAccounts(input.accounts, input.state).filter((account) => !input.state.disabled.includes(account.id) && !input.exclude?.has(account.id));
+}
+function compareDeadline(left, right) {
+  if (left === right)
+    return 0;
+  if (left === null)
+    return 1;
+  if (right === null)
+    return -1;
+  return left - right;
+}
+function compareRemaining(left, right) {
+  if (left === right)
+    return 0;
+  if (left === null)
+    return 1;
+  if (right === null)
+    return -1;
+  return right - left;
+}
+function rankCandidates(input, now) {
+  const rows = rotationCandidates(input).map((account, index) => rankKey(account, input.quotas.accounts[account.id], index, now));
+  rows.sort((left, right) => {
+    const leftTier = left.source === "quota" ? 0 : 1;
+    const rightTier = right.source === "quota" ? 0 : 1;
+    if (leftTier !== rightTier)
+      return leftTier - rightTier;
+    if (leftTier === 0) {
+      const byDeadline = compareDeadline(left.monthlyResetAt, right.monthlyResetAt);
+      if (byDeadline !== 0)
+        return byDeadline;
+      const byRemaining = compareRemaining(left.remaining, right.remaining);
+      if (byRemaining !== 0)
+        return byRemaining;
+    }
+    return left.position - right.position;
+  });
+  return rows.map((row, index) => ({ ...row, position: index }));
+}
+function toRotationView(ranked, asOf) {
+  const accounts = ranked.map((row) => ({
+    id: row.account.id,
+    monthlyResetAt: row.monthlyResetAt,
+    remaining: row.remaining,
+    position: row.position,
+    source: row.source
+  }));
+  return { strategy: "earliest-reset", asOf, accounts };
+}
+function latestElapsed(deadlines, now) {
+  let latest = null;
+  for (const deadline of deadlines) {
+    if (deadline > now)
+      continue;
+    if (latest === null || deadline > latest)
+      latest = deadline;
+  }
+  return latest;
+}
+function maxNullable(left, right) {
+  if (left === null)
+    return right;
+  if (right === null)
+    return left;
+  return Math.max(left, right);
+}
+function newestSample(left, right) {
+  if (!left)
+    return right;
+  if (!right)
+    return left;
+  return left.fetchedAt >= right.fetchedAt ? left : right;
+}
+async function runQuotaHook(quotas, hook, account) {
+  if (!hook)
+    return;
+  const before = quotas.accounts[account.id];
+  let result;
+  try {
+    result = await hook(account);
+  } catch {
+    return;
+  }
+  if (!result)
+    return;
+  if (quotas.accounts[account.id] !== before)
+    return;
+  quotas.accounts[account.id] = effectiveQuotaSnapshot(before, result);
+}
+async function selectEarliestReset(input) {
+  const clock = () => input.now ?? Date.now();
+  const previousID = input.state.activeID;
+  const cold = input.memory === undefined;
+  const incumbent = input.memory && input.memory.id === previousID ? input.memory : undefined;
+  const candidates = rotationCandidates(input);
+  const active = candidates.find((account) => account.id === previousID);
+  const priorMonthly = input.memory?.monthlyByID;
+  const observed = new Map;
+  const observedDeadlines = [];
+  let dropped = false;
+  if (incumbent && incumbent.monthlyResetAt !== null && Number.isFinite(incumbent.monthlyResetAt)) {
+    observedDeadlines.push(incumbent.monthlyResetAt);
+  }
+  const snapshotFor = (accountID) => input.quotas.accounts[accountID];
+  const usable = (account, now) => accountUsable(account.id, input.state, input.quotas, input.cooldowns, input.threshold, now);
+  const elapsedDeadline = (now) => {
+    const handled = incumbent?.handledResetThrough ?? null;
+    let latest = null;
+    for (const deadline of observedDeadlines) {
+      if (deadline > now)
+        continue;
+      if (handled !== null && deadline <= handled)
+        continue;
+      if (latest === null || deadline > latest)
+        latest = deadline;
+    }
+    return latest;
+  };
+  const freshDrop = (now) => {
+    if (!active)
+      return false;
+    const prior = priorMonthly?.get(active.id);
+    if (!prior)
+      return false;
+    const age = now - prior.fetchedAt;
+    if (!Number.isFinite(prior.fetchedAt) || !Number.isFinite(age) || age < 0 || age >= STALE_SNAPSHOT_MS)
+      return false;
+    const current = snapshotFor(active.id);
+    if (!rankFresh(current, now))
+      return false;
+    if (current === undefined || current.monthly === undefined)
+      return false;
+    if (current.fetchedAt <= prior.fetchedAt)
+      return false;
+    return current.monthly.percent < prior.percent;
+  };
+  const observe = (now) => {
+    for (const account of candidates) {
+      const snapshot = snapshotFor(account.id);
+      if (!rankFresh(snapshot, now) || !snapshot || !snapshot.monthly)
+        continue;
+      observed.set(account.id, { percent: snapshot.monthly.percent, fetchedAt: snapshot.fetchedAt });
+    }
+    if (active) {
+      const deadline = finiteDeadline(snapshotFor(active.id));
+      if (deadline !== null && !observedDeadlines.includes(deadline))
+        observedDeadlines.push(deadline);
+    }
+    if (!cold && freshDrop(now))
+      dropped = true;
+  };
+  const due = (now) => elapsedDeadline(now) !== null || dropped;
+  const earliestFutureReset = (now) => {
+    let earliest = null;
+    for (const account of candidates) {
+      const reset = nextReset(input.quotas.accounts[account.id], now);
+      if (reset !== null && (earliest === null || reset < earliest))
+        earliest = reset;
+    }
+    return earliest;
+  };
+  const commit = (chosen, now) => {
+    const sameIncumbent = incumbent !== undefined && chosen.id === previousID;
+    const currentDeadline = finiteDeadline(input.quotas.accounts[chosen.id]);
+    const monthlyResetAt = sameIncumbent ? currentDeadline ?? incumbent.monthlyResetAt : currentDeadline;
+    const handledResetThrough = sameIncumbent ? maxNullable(incumbent.handledResetThrough, latestElapsed(observedDeadlines, now)) : currentDeadline !== null && currentDeadline <= now ? currentDeadline : null;
+    const monthlyByID = new Map;
+    for (const account of input.accounts) {
+      const sample = newestSample(observed.get(account.id), priorMonthly?.get(account.id));
+      if (sample)
+        monthlyByID.set(account.id, sample);
+    }
+    return { id: chosen.id, monthlyResetAt, handledResetThrough, monthlyByID };
+  };
+  const finish = (chosen, reason, now, provisional = false) => {
+    return {
+      account: chosen,
+      previousID,
+      changed: chosen.id !== previousID,
+      reason,
+      nextReset: null,
+      memory: provisional ? input.memory : commit(chosen, now)
+    };
+  };
+  let now = clock();
+  observe(now);
+  if (!cold && active && usable(active, now) && !due(now)) {
+    await runQuotaHook(input.quotas, input.ensureQuota, active);
+    now = clock();
+    observe(now);
+    if (usable(active, now) && !due(now))
+      return finish(active, "active", now);
+  }
+  const probe = input.exclude?.size ? undefined : input.probeQuota;
+  const probed = new Set;
+  while (probe && probed.size < MAX_TRANSITION_PROBES) {
+    now = clock();
+    observe(now);
+    if (!cold && active && usable(active, now) && !due(now))
+      return finish(active, "active", now);
+    const row = rankCandidates(input, now).find((item) => !probed.has(item.account.id) && !inCooldown(input.cooldowns.accounts[item.account.id], now) && (probeStale(item.snapshot, now) || hasElapsedWindow(item.snapshot, now) || cold && (item.source === "missing" || item.source === "error")));
+    if (!row)
+      break;
+    probed.add(row.account.id);
+    await runQuotaHook(input.quotas, probe, row.account);
+  }
+  now = clock();
+  observe(now);
+  if (!cold && active && usable(active, now) && !due(now))
+    return finish(active, "active", now);
+  const ranked = rankCandidates(input, now);
+  const usableRows = ranked.filter((row) => usable(row.account, now));
+  if (cold && !usableRows.some((row) => row.source === "quota") && active && usable(active, now)) {
+    return finish(active, "active", now, true);
+  }
+  const picked = usableRows[0];
+  if (!picked) {
+    return {
+      account: undefined,
+      previousID,
+      changed: false,
+      reason: "exhausted",
+      nextReset: earliestFutureReset(now),
+      memory: input.memory
+    };
+  }
+  let chosen = picked;
+  if (chosen.account.id !== previousID && active && usable(active, now)) {
+    const activeRow = ranked.find((row) => row.account.id === active.id);
+    if (activeRow && activeRow.source === "quota" && chosen.source === "quota" && activeRow.monthlyResetAt !== null && chosen.monthlyResetAt !== null && activeRow.monthlyResetAt === chosen.monthlyResetAt && activeRow.remaining !== null && chosen.remaining !== null) {
+      const gap = chosen.remaining - activeRow.remaining;
+      if (gap >= 0 && gap < TIE_KEEP_ACTIVE_PP)
+        chosen = activeRow;
+    }
+  }
+  const reason = chosen.account.id === previousID ? "active" : !active ? "fallback" : !usable(active, now) ? "quota" : !cold && due(now) ? "reset" : "rank";
+  return finish(chosen.account, reason, now, cold && chosen.source !== "quota");
+}
+
 // src/status.ts
+var epoch = Math.floor(performance.timeOrigin * 1000);
+var revision = 0;
 function buildStatus(input) {
-  const now = Date.now();
+  const now = input.asOf ?? Date.now();
   const accounts = input.state.order.flatMap((id) => {
     const account = input.accounts.find((item) => item.id === id);
     if (!account)
@@ -1052,6 +1376,9 @@ function buildStatus(input) {
   });
   return {
     version: 1,
+    ready: input.ready ?? true,
+    epoch,
+    revision: ++revision,
     generatedAt: now,
     dataDir: input.dataDir,
     owner: input.owner,
@@ -1061,6 +1388,7 @@ function buildStatus(input) {
     today: input.today,
     month: input.month,
     switches: input.switches.slice(-10).reverse(),
+    ...input.rotation ? { rotation: input.rotation } : {},
     ...input.dashboard ? { dashboard: input.dashboard } : {},
     ...input.lastError ? { lastError: input.lastError } : {}
   };
@@ -1320,27 +1648,41 @@ var server_default = {
     const modelNames = new Map;
     let pricingAt = 0;
     const inFlight = new Map;
+    const forcedProbeAt = new Map;
     const registrations = [];
     const dashboardRef = { value: undefined };
     let dashboardEntry;
     let stopped = false;
     let accounts = [];
     let state = { version: 1, order: [], disabled: [], updatedAt: 0 };
-    let quotas = await readQuotaCache(files.quota);
+    const quotas = await readQuotaCache(files.quota);
+    const quotaErrors = new Map;
     let cooldowns = await readCooldowns(files.cooldown);
+    const pendingCooldowns = new Map;
     let switches = await readSwitches(files.switches);
     let aggregates = await loadAggregates();
     let lastError;
+    let rotationMemory;
+    let rotationTail;
     let owner = await resolveOwner(directory, config.owner);
     let ownerAt = Date.now();
     const machineID = await resolveMachine(directory);
     let statusTimer;
     let statusDue = Number.POSITIVE_INFINITY;
+    let statusWrites = Promise.resolve();
+    let ready = false;
+    let initialQuotaPass;
+    let finishStartup;
+    const startup = new Promise((resolve) => {
+      finishStartup = resolve;
+    });
+    let manualRefresh;
     let discoveryTimer;
     let discoveryAttempt = 0;
     let lastReloadAt = 0;
     let eventIterator;
     let eventLoop;
+    await registerRpc();
     async function loadAggregates() {
       const now = Date.now();
       const [today, month] = await Promise.all([
@@ -1400,7 +1742,13 @@ var server_default = {
       return owner;
     }
     function makeStatus() {
+      const rotation = config.strategy === "earliest-reset" ? (() => {
+        const asOf = Date.now();
+        const view = toRotationView(rankCandidates({ accounts, state, quotas, cooldowns, threshold: config.switchAtPercent }, asOf), asOf);
+        return { rotation: view, asOf };
+      })() : undefined;
       return buildStatus({
+        ready,
         dataDir: directory,
         owner,
         machineID,
@@ -1413,10 +1761,16 @@ var server_default = {
         switches,
         ...dashboardRef.value ? { dashboard: { url: dashboardRef.value.url, port: dashboardRef.value.port } } : {},
         threshold: config.switchAtPercent,
-        ...lastError ? { lastError } : {}
+        ...lastError ? { lastError } : {},
+        ...rotation ?? {}
       });
     }
-    async function writeCurrentStatus() {
+    function writeCurrentStatus() {
+      const write = statusWrites.then(persistCurrentStatus);
+      statusWrites = write.catch(() => {});
+      return write;
+    }
+    async function persistCurrentStatus() {
       const marker = await readJson(files.clearRequest);
       let reload = typeof marker?.at === "number" && marker.at > aggregates.at || Date.now() - aggregates.at > 3000;
       if (!reload) {
@@ -1436,26 +1790,42 @@ var server_default = {
       await currentOwner();
       return makeStatus();
     }
+    function refreshStatus() {
+      if (manualRefresh)
+        return manualRefresh;
+      const useStartupPass = !ready;
+      manualRefresh = (async () => {
+        await startup;
+        if (useStartupPass && initialQuotaPass)
+          await initialQuotaPass;
+        else
+          await refreshAll(true);
+        aggregates = await loadAggregates();
+        await writeCurrentStatus();
+        return currentStatus();
+      })().finally(() => {
+        manualRefresh = undefined;
+      });
+      return manualRefresh;
+    }
     async function registerRpc() {
       if (!ctx.rpc)
         return;
       try {
         const registration = await ctx.rpc.register(GoPool, {
           status: async () => currentStatus(),
-          refresh: async () => {
-            await refreshAll(true);
-            aggregates = await loadAggregates();
-            await writeCurrentStatus();
-            return currentStatus();
-          }
+          refresh: refreshStatus
         });
         registrations.push(registration);
       } catch (error) {
         logger.warn("failed to register RPC", error);
       }
     }
+    function latestQuotaAttempt(accountID) {
+      return quotaErrors.get(accountID)?.latest ?? quotas.accounts[accountID];
+    }
     async function refreshQuota(account, force = false) {
-      const cached = quotas.accounts[account.id];
+      const cached = latestQuotaAttempt(account.id);
       if (!force && cached && quotaFresh(cached, config.refreshSeconds))
         return cached;
       const pending = inFlight.get(account.id);
@@ -1465,8 +1835,15 @@ var server_default = {
         usageURL: config.usageURL,
         timeoutMs: config.requestTimeoutMs
       }).then(async (snapshot) => {
-        quotas.accounts[account.id] = snapshot;
-        await writeQuotaCache(files.quota, directory, quotas).catch((error) => logger.error("failed to persist quota cache", error));
+        const current = quotas.accounts[account.id];
+        if (snapshot.error === undefined) {
+          quotaErrors.delete(account.id);
+        } else {
+          const lastGood = current?.error === undefined ? current : quotaErrors.get(account.id)?.lastGood;
+          quotaErrors.set(account.id, { latest: snapshot, lastGood });
+        }
+        quotas.accounts[account.id] = effectiveQuotaSnapshot(current, snapshot);
+        await writeQuotaCache(files.quota, directory, account.id, snapshot).catch((error) => logger.error("failed to persist quota cache", error));
         scheduleStatus();
         return snapshot;
       }).finally(() => inFlight.delete(account.id));
@@ -1500,7 +1877,7 @@ var server_default = {
         }
         state = await reconcileAccounts(files.accounts, directory, accounts);
         scheduleStatus(50);
-        refreshAll(true).catch((error) => logger.error("failed to refresh quotas", error));
+        return { quotaPass: refreshAll(true).catch((error) => logger.error("failed to refresh quotas", error)) };
       } catch (error) {
         logger.error("failed to discover accounts", error);
       }
@@ -1524,18 +1901,25 @@ var server_default = {
       }, delay);
       discoveryTimer.unref?.();
     }
-    async function select(exclude) {
+    function select(exclude) {
+      if (config.strategy !== "earliest-reset")
+        return selectOne(exclude);
+      const next = (rotationTail ??= Promise.resolve()).then(() => selectOne(exclude));
+      rotationTail = next.then(() => {}, () => {});
+      return next;
+    }
+    async function selectOne(exclude) {
       const current = await loadAccountState(files.accounts) ?? state;
       state = current;
-      const result = await selectAccount({
-        accounts,
-        state,
-        quotas,
-        cooldowns,
-        threshold: config.switchAtPercent,
-        ...exclude ? { exclude } : {},
-        ensureQuota: (account) => refreshQuota(account)
-      });
+      const activeWasCooling = current.activeID !== undefined && coolingNow(current.activeID);
+      let result = await pickAccount(exclude);
+      const cooling = accounts.filter(({ id }) => coolingNow(id)).map(({ id }) => id);
+      const activeJustCooled = !activeWasCooling && current.activeID !== undefined && cooling.includes(current.activeID);
+      if (activeJustCooled || result.account && cooling.includes(result.account.id)) {
+        result = await pickAccount(new Set([...exclude ?? [], ...cooling]));
+      }
+      if (result.account && coolingNow(result.account.id))
+        result = coolingResult(result);
       if (result.account && result.changed) {
         state = await setActiveAccount(files.accounts, directory, result.account.id);
         const from = accounts.find((item) => item.id === result.previousID);
@@ -1550,11 +1934,59 @@ var server_default = {
         logger.info(`switched to ${result.account.label}`, { reason: result.reason });
         scheduleStatus(30);
       }
+      if (result.account && coolingNow(result.account.id))
+        result = coolingResult(result);
+      if ("memory" in result)
+        rotationMemory = result.memory;
       if (result.account)
         lastError = undefined;
       else if (accounts.length > 0)
         lastError = "all OpenCode Go accounts are exhausted";
       return result;
+    }
+    function coolingResult(result) {
+      return {
+        account: undefined,
+        previousID: result.previousID,
+        changed: false,
+        reason: "exhausted",
+        nextReset: null,
+        rejectedCoolingID: result.account?.id
+      };
+    }
+    async function probeQuota(account) {
+      const now = Date.now();
+      const windowSeconds = Math.min(config.refreshSeconds, 60);
+      const lastForced = forcedProbeAt.get(account.id) ?? Number.NEGATIVE_INFINITY;
+      if (now - lastForced < windowSeconds * 1000 || quotaFresh(latestQuotaAttempt(account.id), windowSeconds, now))
+        return;
+      forcedProbeAt.set(account.id, now);
+      return refreshQuota(account, true);
+    }
+    function coolingNow(accountID) {
+      return pendingCooldowns.has(accountID) || inCooldown(cooldowns.accounts[accountID]);
+    }
+    function pickAccount(exclude) {
+      const cooldownView = pendingCooldowns.size === 0 ? cooldowns : { ...cooldowns, accounts: { ...cooldowns.accounts } };
+      for (const id of pendingCooldowns.keys())
+        cooldownView.accounts[id] = Number.POSITIVE_INFINITY;
+      const input = {
+        accounts,
+        state,
+        quotas,
+        cooldowns: cooldownView,
+        threshold: config.switchAtPercent,
+        ...exclude ? { exclude } : {},
+        ensureQuota: async (account) => {
+          await refreshQuota(account);
+          return;
+        }
+      };
+      return config.strategy === "earliest-reset" ? selectEarliestReset({
+        ...input,
+        memory: rotationMemory,
+        ...!exclude?.size ? { probeQuota } : {}
+      }) : selectAccount(input);
     }
     function applyHeaders(headers, account) {
       applyAuthorization(headers, account);
@@ -1566,12 +1998,20 @@ var server_default = {
         if (Date.now() - lastReloadAt > 30000)
           await reloadAccounts();
       }
-      let selection = await select();
-      let account = selection.account;
+      const selection = await select();
+      let account = selection.account && !coolingNow(selection.account.id) ? selection.account : undefined;
       let exhausted = false;
       if (!account) {
-        const fallback = accounts.find((item) => item.id === state.activeID) ?? accounts[0];
+        const available = accounts.filter(({ id }) => !coolingNow(id));
+        const fallback = available.find(({ id }) => accountUsable(id, state, quotas, cooldowns, config.switchAtPercent)) ?? available.find(({ id }) => id === state.activeID) ?? available[0];
         if (!fallback) {
+          const token = input.request.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
+          if (accounts.some((item) => item.token === token)) {
+            const headers = new Headers(input.request.headers);
+            for (const name of ["authorization", "x-opencode-org-id", "x-org-id"])
+              headers.delete(name);
+            input.request = rebuildRequest(input.request, input.request.url, headers);
+          }
           requestContexts.set(input.request, {
             accountID: "none",
             accountLabel: "none",
@@ -1639,9 +2079,15 @@ var server_default = {
       await markFailure(context, response);
       while (!stopped && attempted.size < accounts.length) {
         const selection = await select(attempted);
+        if (selection.rejectedCoolingID && !attempted.has(selection.rejectedCoolingID)) {
+          attempted.add(selection.rejectedCoolingID);
+          continue;
+        }
         if (!selection.account)
           break;
         attempted.add(selection.account.id);
+        if (coolingNow(selection.account.id))
+          continue;
         const template = context.template;
         if (!template)
           break;
@@ -1688,24 +2134,32 @@ var server_default = {
       const account = accounts.find((item) => item.id === accountID);
       if (!account)
         return;
-      if (!force && quotaFresh(quotas.accounts[accountID], config.refreshSeconds))
-        return;
       await refreshQuota(account, force).catch((error) => logger.error("failed to refresh quota", error));
     }
     async function markFailure(context, response) {
+      const id = context.accountID;
+      pendingCooldowns.set(id, (pendingCooldowns.get(id) ?? 0) + 1);
       const now = Date.now();
-      if (response.status === 429) {
-        const account = accounts.find((item) => item.id === context.accountID);
-        if (account)
-          await refreshQuota(account, true).catch(() => {});
-        const retryAfter = parseRetryAfter(response.headers.get("retry-after"), now);
-        const until = limitingReset(quotas.accounts[context.accountID], now) ?? retryAfter ?? now + 5 * 60000;
-        cooldowns = await writeCooldown(files.cooldown, directory, context.accountID, until);
-        logger.warn(`account ${context.accountLabel} hit a quota limit`, { until });
-      } else {
-        cooldowns = await writeCooldown(files.cooldown, directory, context.accountID, now + 15 * 60000);
-        lastError = `${context.accountLabel} rejected the request (${response.status})`;
-        logger.warn(`account ${context.accountLabel} rejected the request`, { status: response.status });
+      try {
+        if (response.status === 429) {
+          const account = accounts.find((item) => item.id === id);
+          if (account)
+            await refreshQuota(account, true).catch(() => {});
+          const retryAfter = parseRetryAfter(response.headers.get("retry-after"), now);
+          const until = limitingReset(quotas.accounts[id], now) ?? retryAfter ?? now + 5 * 60000;
+          cooldowns = await writeCooldown(files.cooldown, directory, id, until);
+          logger.warn(`account ${context.accountLabel} hit a quota limit`, { until });
+        } else {
+          cooldowns = await writeCooldown(files.cooldown, directory, id, now + 15 * 60000);
+          lastError = `${context.accountLabel} rejected the request (${response.status})`;
+          logger.warn(`account ${context.accountLabel} rejected the request`, { status: response.status });
+        }
+      } finally {
+        const pending = pendingCooldowns.get(id) ?? 0;
+        if (pending > 1)
+          pendingCooldowns.set(id, pending - 1);
+        else
+          pendingCooldowns.delete(id);
       }
       scheduleStatus(30);
     }
@@ -1914,16 +2368,9 @@ var server_default = {
       try {
         const dashboard = await startDashboard({
           port: config.dashboardPort,
-          getStatus: async () => {
-            if (Date.now() - aggregates.at > 3000)
-              aggregates = await loadAggregates();
-            await currentOwner();
-            return makeStatus();
-          },
+          getStatus: currentStatus,
           refresh: async () => {
-            await refreshAll(true);
-            aggregates = await loadAggregates();
-            await writeCurrentStatus();
+            await refreshStatus();
           },
           clear: async (filter) => {
             const result = await clearUsage(files.events, filter);
@@ -1949,17 +2396,19 @@ var server_default = {
     try {
       await loadPricing();
       await pruneUsage(files.events).catch(() => {});
-      await reloadAccounts();
+      initialQuotaPass = (await reloadAccounts())?.quotaPass;
       if (accounts.length === 0)
         logger.warn("no OpenCode Go connections found yet");
       await registerHooks();
-      await registerRpc();
       await startDashboardIfEnabled();
       startEventLoop();
-      await writeCurrentStatus().catch((error) => logger.error("failed to write initial status", error));
     } catch (error) {
       logger.error("setup failed", error);
+    } finally {
+      ready = true;
+      finishStartup();
     }
+    await writeCurrentStatus().catch((error) => logger.error("failed to write initial status", error));
     return async () => {
       stopped = true;
       if (statusTimer)

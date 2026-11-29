@@ -81,6 +81,15 @@ export function quotaFresh(snapshot: QuotaSnapshot | undefined, refreshSeconds: 
   return snapshot !== undefined && now - snapshot.fetchedAt < refreshSeconds * 1000
 }
 
+export function isTransientQuotaError(snapshot: QuotaSnapshot) {
+  // Match accountUsable's 401/403 detection.
+  return snapshot.error !== undefined && !/(401|403)/.test(snapshot.error)
+}
+
+export function effectiveQuotaSnapshot(current: QuotaSnapshot | undefined, attempt: QuotaSnapshot) {
+  return current && !isTransientQuotaError(current) && isTransientQuotaError(attempt) ? current : attempt
+}
+
 export function windows(snapshot: QuotaSnapshot | undefined): QuotaWindow[] {
   if (!snapshot) return []
   return WINDOWS.flatMap((name) => {

@@ -4,6 +4,8 @@ import type { Command as CommandSpec, MenuItem as MenuItemSpec, PanelTab } from 
 import { For, createSignal, onCleanup } from "solid-js"
 import { activeAccount, compact, money, percent, planValue, quotaLine } from "./format"
 import { GoPool } from "./rpc"
+import { acceptStatus, statusReady } from "./status-guard"
+import { loadStatus } from "./tui-load"
 import type { ModelUsage, Status } from "./types"
 
 function menuDetail(status: Status | undefined) {
@@ -57,21 +59,24 @@ export default Plugin.define({
   },
   setup(ctx) {
     const [status, setStatus] = createSignal<Status>()
+    const controller = new AbortController()
     let disposed = false
 
     const load = async () => {
       try {
-        const value = (await ctx.client.rpc(GoPool).status({})) as Status
-        if (!disposed) setStatus(value)
-      } catch {
-        // The panel shows the last snapshot once the server part answers.
-      }
+        const value = await loadStatus(() => ctx.client.rpc(GoPool).status({}) as Promise<Status>, {
+          signal: controller.signal,
+          disposed: () => disposed,
+          ready: statusReady,
+        })
+        if (!disposed) setStatus((previous) => acceptStatus(previous, value))
+      } catch {}
     }
 
     const refresh = async () => {
       try {
         const value = (await ctx.client.rpc(GoPool).refresh({})) as Status
-        if (!disposed) setStatus(value)
+        if (!disposed && value) setStatus((previous) => acceptStatus(previous, value))
       } catch {
         // Keep the last snapshot while the server is unavailable.
       }
@@ -161,6 +166,7 @@ export default Plugin.define({
 
     onCleanup(() => {
       disposed = true
+      controller.abort()
     })
   },
 })

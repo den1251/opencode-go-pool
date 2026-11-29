@@ -36,7 +36,7 @@ The **Go Pool** side panel shows the same data and has a **Refresh** button. It 
 
 ## What it does
 
-- Rotates between OpenCode Go accounts in a persistent order: one account is used until its Go allowance is drained, then the next.
+- Rotates between OpenCode Go accounts. By default one account is used until its Go allowance is drained, then the next; `earliest-reset` instead prefers the account whose monthly allowance expires soonest, but only at a rotation point — a usable active account is never preempted.
 - Reads the account-level usage percentage from OpenCode's Go API: `GET https://opencode.ai/zen/go/v1/usage` (`rolling` / `weekly` / `monthly`, each with `status`, `percent`, `resetsAt`).
 - Tracks local tokens and cost per person, per account and per model. Usage is stored only on the machine where the plugin runs.
 - Shows account quota and local usage in the OpenCode CLI and Desktop.
@@ -79,6 +79,12 @@ Accounts with the same Console workspace (`orgID`) are treated as one account, b
 
 The first usable account in the persistent order is active. New accounts are discovered newest-first, so the account currently active in OpenCode is preferred on first run. When the active account reaches 100% in any window (or Go returns `429`), the next usable account is selected and persisted automatically.
 
+The account order above describes the default `"sticky"` strategy. `"earliest-reset"` ranks accounts by their monthly reset instead: the account whose monthly allowance expires soonest is preferred at each rotation point, so that quota is spent before it resets. If any of its quota windows is exhausted, another account serves instead. A standby that recovers a short window, leaves a cooldown or ranks better never displaces a usable active; the preferred account is chosen again only at a later rotation point, when the active becomes ineligible or its own monthly reset is due. Accounts with the same monthly reset time are ordered by more remaining monthly quota, then by the existing account order.
+
+The 5-hour, weekly and monthly windows are hard caps: reaching one blocks the account for that period even when the other windows have headroom. The plugin only chooses which account to use, and on this OpenCode version it cannot cancel a request that is already being dispatched. When every account looks exhausted, the request may still reach the provider, and Go's `429` is the real gate. For sequential requests that costs one failed request per blocked account per cooldown; concurrent requests or a fully exhausted pool can attempt again.
+
+Under `"earliest-reset"`, extra quota refreshes can add up to two request timeouts before a request is dispatched, about 10 seconds at the default `requestTimeoutMs`. They run at a rotation point — when the active account becomes unusable, its monthly reset is due, or the plugin is choosing for the first time and an account's quota is unknown or stale — whether or not a switch results; retries after a `429` do not repeat them.
+
 ## Configuration
 
 Plugin options are passed through the OpenCode config entry:
@@ -89,6 +95,7 @@ Plugin options are passed through the OpenCode config entry:
     {
       "package": "opencode-go-pool",
       "options": {
+        "strategy": "sticky",
         "switchAtPercent": 100,
         "refreshSeconds": 60,
         "dashboard": false,
@@ -101,6 +108,7 @@ Plugin options are passed through the OpenCode config entry:
 
 | Option | Default | Meaning |
 |---|---|---|
+| `strategy` | `"sticky"` | Account rotation algorithm: `"sticky"` or `"earliest-reset"` |
 | `switchAtPercent` | `100` | Switch when any window reaches this used percentage |
 | `refreshSeconds` | `60` | Quota cache lifetime |
 | `dashboard` | `false` | Start the optional local dashboard |
