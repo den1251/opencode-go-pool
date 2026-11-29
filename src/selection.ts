@@ -17,7 +17,7 @@ export interface SelectResult {
   account: Account | undefined
   previousID: string | undefined
   changed: boolean
-  reason: "active" | "quota" | "cooldown" | "fallback" | "exhausted"
+  reason: "active" | "quota" | "cooldown" | "fallback" | "exhausted" | "reset" | "rank"
   nextReset: number | null
 }
 

@@ -13,8 +13,9 @@ import { ensureDir, readJson, withLock, writeJsonAtomic } from "./fs-utils"
 import { resolveOwner } from "./identity"
 import { resolveMachine } from "./machine"
 import { aggregateUsage, applyEntry, dayKey, monthKey, normalizeTokens, pruneUsage, recordUsage } from "./ledger"
-import { fetchQuota, limitingReset, nextReset, quotaFresh } from "./quota"
-import { selectAccount } from "./selection"
+import { effectiveQuotaSnapshot, fetchQuota, inCooldown, limitingReset, nextReset, quotaFresh } from "./quota"
+import { accountUsable, selectAccount, type SelectInput, type SelectResult } from "./selection"
+import { rankCandidates, selectEarliestReset, toRotationView, type RotationMemory } from "./rotation"
 import { appendSwitch, buildStatus, readSwitches, writeStatus } from "./status"
 import { loadAccountState, reconcileAccounts, setActiveAccount } from "./state-store"
 import { readResponseUsage, type RawUsage } from "./usage"
@@ -169,17 +170,23 @@ export default {
     const modelNames = new Map<string, string>()
     let pricingAt = 0
     const inFlight = new Map<string, Promise<QuotaSnapshot>>()
+    const forcedProbeAt = new Map<string, number>()
     const registrations: Registration[] = []
     const dashboardRef: { value: Dashboard | undefined } = { value: undefined }
     let dashboardEntry: { dashboard: Dashboard; refs: number } | undefined
     let stopped = false
     let accounts: Account[] = []
     let state: AccountState = { version: 1, order: [], disabled: [], updatedAt: 0 }
-    let quotas: QuotaCache = await readQuotaCache(files.quota)
+    const quotas: QuotaCache = await readQuotaCache(files.quota)
+    // Selection/status use the effective cache. Keep failed attempts and any displaced good sample separately.
+    const quotaErrors = new Map<string, { latest: QuotaSnapshot; lastGood: QuotaSnapshot | undefined }>()
     let cooldowns: CooldownCache = await readCooldowns(files.cooldown)
+    const pendingCooldowns = new Map<string, number>()
     let switches: SwitchEntry[] = await readSwitches(files.switches)
     let aggregates = await loadAggregates()
     let lastError: string | undefined
+    let rotationMemory: RotationMemory | undefined
+    let rotationTail: Promise<void> | undefined
     let owner = await resolveOwner(directory, config.owner)
     let ownerAt = Date.now()
     const machineID = await resolveMachine(directory)
@@ -258,6 +265,17 @@ export default {
     }
 
     function makeStatus(): Status {
+      const rotation =
+        config.strategy === "earliest-reset"
+          ? (() => {
+              const asOf = Date.now()
+              const view = toRotationView(
+                rankCandidates({ accounts, state, quotas, cooldowns, threshold: config.switchAtPercent }, asOf),
+                asOf,
+              )
+              return { rotation: view, asOf }
+            })()
+          : undefined
       return buildStatus({
         ready,
         dataDir: directory,
@@ -273,6 +291,7 @@ export default {
         ...(dashboardRef.value ? { dashboard: { url: dashboardRef.value.url, port: dashboardRef.value.port } } : {}),
         threshold: config.switchAtPercent,
         ...(lastError ? { lastError } : {}),
+        ...(rotation ?? {}),
       })
     }
 
@@ -332,8 +351,13 @@ export default {
       }
     }
 
+    function latestQuotaAttempt(accountID: string) {
+      return quotaErrors.get(accountID)?.latest ?? quotas.accounts[accountID]
+    }
+
+    // Returns the raw attempt (including probe failures); callers deciding eligibility read `quotas`.
     async function refreshQuota(account: Account, force = false) {
-      const cached = quotas.accounts[account.id]
+      const cached = latestQuotaAttempt(account.id)
       if (!force && cached && quotaFresh(cached, config.refreshSeconds)) return cached
       const pending = inFlight.get(account.id)
       if (pending) return pending
@@ -342,8 +366,15 @@ export default {
         timeoutMs: config.requestTimeoutMs,
       })
         .then(async (snapshot) => {
-          quotas.accounts[account.id] = snapshot
-          await writeQuotaCache(files.quota, directory, quotas).catch((error) =>
+          const current = quotas.accounts[account.id]
+          if (snapshot.error === undefined) {
+            quotaErrors.delete(account.id)
+          } else {
+            const lastGood = current?.error === undefined ? current : quotaErrors.get(account.id)?.lastGood
+            quotaErrors.set(account.id, { latest: snapshot, lastGood })
+          }
+          quotas.accounts[account.id] = effectiveQuotaSnapshot(current, snapshot)
+          await writeQuotaCache(files.quota, directory, account.id, snapshot).catch((error) =>
             logger.error("failed to persist quota cache", error),
           )
           scheduleStatus()
@@ -406,18 +437,27 @@ export default {
       discoveryTimer.unref?.()
     }
 
-    async function select(exclude?: ReadonlySet<string>) {
+    function select(exclude?: ReadonlySet<string>) {
+      if (config.strategy !== "earliest-reset") return selectOne(exclude)
+      const next = (rotationTail ??= Promise.resolve()).then(() => selectOne(exclude))
+      rotationTail = next.then(
+        () => {},
+        () => {},
+      )
+      return next
+    }
+
+    async function selectOne(exclude?: ReadonlySet<string>): Promise<SelectResult & { rejectedCoolingID?: string }> {
       const current = (await loadAccountState(files.accounts)) ?? state
       state = current
-      const result = await selectAccount({
-        accounts,
-        state,
-        quotas,
-        cooldowns,
-        threshold: config.switchAtPercent,
-        ...(exclude ? { exclude } : {}),
-        ensureQuota: (account) => refreshQuota(account),
-      })
+      const activeWasCooling = current.activeID !== undefined && coolingNow(current.activeID)
+      let result = await pickAccount(exclude)
+      const cooling = accounts.filter(({ id }) => coolingNow(id)).map(({ id }) => id)
+      const activeJustCooled = !activeWasCooling && current.activeID !== undefined && cooling.includes(current.activeID)
+      if (activeJustCooled || (result.account && cooling.includes(result.account.id))) {
+        result = await pickAccount(new Set([...(exclude ?? []), ...cooling]))
+      }
+      if (result.account && coolingNow(result.account.id)) result = coolingResult(result)
       if (result.account && result.changed) {
         state = await setActiveAccount(files.accounts, directory, result.account.id)
         const from = accounts.find((item) => item.id === result.previousID)
@@ -432,9 +472,63 @@ export default {
         logger.info(`switched to ${result.account.label}`, { reason: result.reason })
         scheduleStatus(30)
       }
+      // Cooldown can land while the active ID or switch log is being written.
+      if (result.account && coolingNow(result.account.id)) result = coolingResult(result)
+      if ("memory" in result) rotationMemory = result.memory
       if (result.account) lastError = undefined
       else if (accounts.length > 0) lastError = "all OpenCode Go accounts are exhausted"
       return result
+    }
+
+    function coolingResult(result: SelectResult) {
+      return {
+        account: undefined,
+        previousID: result.previousID,
+        changed: false,
+        reason: "exhausted" as const,
+        nextReset: null,
+        rejectedCoolingID: result.account?.id,
+      }
+    }
+
+    async function probeQuota(account: Account) {
+      const now = Date.now()
+      // Bound bursts without letting long normal refresh intervals delay transition probes.
+      const windowSeconds = Math.min(config.refreshSeconds, 60)
+      const lastForced = forcedProbeAt.get(account.id) ?? Number.NEGATIVE_INFINITY
+      if (now - lastForced < windowSeconds * 1000 || quotaFresh(latestQuotaAttempt(account.id), windowSeconds, now)) return
+      forcedProbeAt.set(account.id, now)
+      return refreshQuota(account, true)
+    }
+
+    function coolingNow(accountID: string) {
+      return pendingCooldowns.has(accountID) || inCooldown(cooldowns.accounts[accountID])
+    }
+
+    function pickAccount(exclude?: ReadonlySet<string>): Promise<SelectResult & { memory?: RotationMemory }> {
+      const cooldownView: CooldownCache = pendingCooldowns.size === 0
+        ? cooldowns
+        : { ...cooldowns, accounts: { ...cooldowns.accounts } }
+      for (const id of pendingCooldowns.keys()) cooldownView.accounts[id] = Number.POSITIVE_INFINITY
+      const input: SelectInput = {
+        accounts,
+        state,
+        quotas,
+        cooldowns: cooldownView,
+        threshold: config.switchAtPercent,
+        ...(exclude ? { exclude } : {}),
+        ensureQuota: async (account) => {
+          await refreshQuota(account)
+          return undefined // Read the effective cache rather than installing the raw attempt.
+        },
+      }
+      return config.strategy === "earliest-reset"
+        ? selectEarliestReset({
+            ...input,
+            memory: rotationMemory,
+            ...(!exclude?.size ? { probeQuota } : {}),
+          })
+        : selectAccount(input)
     }
 
     function applyHeaders(headers: Headers, account: Account) {
@@ -446,12 +540,22 @@ export default {
       if (accounts.some((account) => account.expires !== undefined && account.expires < Date.now() + 5 * 60_000)) {
         if (Date.now() - lastReloadAt > 30_000) await reloadAccounts()
       }
-      let selection = await select()
-      let account = selection.account
+      const selection = await select()
+      let account = selection.account && !coolingNow(selection.account.id) ? selection.account : undefined
       let exhausted = false
       if (!account) {
-        const fallback = accounts.find((item) => item.id === state.activeID) ?? accounts[0]
+        const available = accounts.filter(({ id }) => !coolingNow(id))
+        const fallback = available.find(({ id }) => accountUsable(id, state, quotas, cooldowns, config.switchAtPercent))
+          ?? available.find(({ id }) => id === state.activeID)
+          ?? available[0]
         if (!fallback) {
+          // The host still dispatches this request; do not let its authorization reuse a cooled credential.
+          const token = input.request.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1]
+          if (accounts.some((item) => item.token === token)) {
+            const headers = new Headers(input.request.headers)
+            for (const name of ["authorization", "x-opencode-org-id", "x-org-id"]) headers.delete(name)
+            input.request = rebuildRequest(input.request, input.request.url, headers)
+          }
           requestContexts.set(input.request, {
             accountID: "none",
             accountLabel: "none",
@@ -521,8 +625,13 @@ export default {
 
       while (!stopped && attempted.size < accounts.length) {
         const selection = await select(attempted)
+        if (selection.rejectedCoolingID && !attempted.has(selection.rejectedCoolingID)) {
+          attempted.add(selection.rejectedCoolingID)
+          continue
+        }
         if (!selection.account) break
         attempted.add(selection.account.id)
+        if (coolingNow(selection.account.id)) continue
         const template = context.template
         if (!template) break
         const retryHeaders = new Headers(template.headers)
@@ -569,23 +678,31 @@ export default {
     async function refreshQuotaIfStale(accountID: string, force = false) {
       const account = accounts.find((item) => item.id === accountID)
       if (!account) return
-      if (!force && quotaFresh(quotas.accounts[accountID], config.refreshSeconds)) return
       await refreshQuota(account, force).catch((error) => logger.error("failed to refresh quota", error))
     }
 
     async function markFailure(context: RequestContext, response: Response) {
+      const id = context.accountID
+      // A 429 can share the selection's quota request; publish the pending cooldown before awaiting.
+      pendingCooldowns.set(id, (pendingCooldowns.get(id) ?? 0) + 1)
       const now = Date.now()
-      if (response.status === 429) {
-        const account = accounts.find((item) => item.id === context.accountID)
-        if (account) await refreshQuota(account, true).catch(() => {})
-        const retryAfter = parseRetryAfter(response.headers.get("retry-after"), now)
-        const until = limitingReset(quotas.accounts[context.accountID], now) ?? retryAfter ?? now + 5 * 60_000
-        cooldowns = await writeCooldown(files.cooldown, directory, context.accountID, until)
-        logger.warn(`account ${context.accountLabel} hit a quota limit`, { until })
-      } else {
-        cooldowns = await writeCooldown(files.cooldown, directory, context.accountID, now + 15 * 60_000)
-        lastError = `${context.accountLabel} rejected the request (${response.status})`
-        logger.warn(`account ${context.accountLabel} rejected the request`, { status: response.status })
+      try {
+        if (response.status === 429) {
+          const account = accounts.find((item) => item.id === id)
+          if (account) await refreshQuota(account, true).catch(() => {})
+          const retryAfter = parseRetryAfter(response.headers.get("retry-after"), now)
+          const until = limitingReset(quotas.accounts[id], now) ?? retryAfter ?? now + 5 * 60_000
+          cooldowns = await writeCooldown(files.cooldown, directory, id, until)
+          logger.warn(`account ${context.accountLabel} hit a quota limit`, { until })
+        } else {
+          cooldowns = await writeCooldown(files.cooldown, directory, id, now + 15 * 60_000)
+          lastError = `${context.accountLabel} rejected the request (${response.status})`
+          logger.warn(`account ${context.accountLabel} rejected the request`, { status: response.status })
+        }
+      } finally {
+        const pending = pendingCooldowns.get(id) ?? 0
+        if (pending > 1) pendingCooldowns.set(id, pending - 1)
+        else pendingCooldowns.delete(id)
       }
       scheduleStatus(30)
     }

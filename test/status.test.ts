@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { buildStatus, compact, formatStatusTable, money, percent, tokensText } from "../src/status"
-import type { AccountState, Aggregate, CooldownCache, QuotaCache } from "../src/types"
+import type { AccountState, Aggregate, CooldownCache, QuotaCache, RotationView } from "../src/types"
 import { account, accountUsage, aggregate, modelUsage, tokens } from "./helpers"
 
 const state: AccountState = { version: 1, order: ["a", "b"], disabled: [], activeID: "a", updatedAt: 0 }
@@ -221,6 +221,62 @@ describe("status", () => {
     expect(text).not.toContain("Today:")
     expect(text).toContain("Models this month")
     expect(text).not.toContain("Models today")
+  })
+
+  test("passes the rotation view through with a single clock sample", () => {
+    const rotation: RotationView = {
+      strategy: "earliest-reset",
+      asOf: 1_700_000_000_000,
+      accounts: [
+        { id: "a", monthlyResetAt: 1_700_100_000_000, remaining: 70, position: 0, source: "quota" },
+        { id: "b", monthlyResetAt: null, remaining: null, position: 1, source: "missing" },
+      ],
+    }
+    const realNow = Date.now
+    try {
+      Date.now = () => {
+        throw new Error("buildStatus sampled the clock more than once")
+      }
+      const status = buildStatus({
+        dataDir: "/data",
+        owner: "alice",
+        machineID: "mch_test",
+        accounts,
+        state,
+        quotas,
+        cooldowns,
+        today: empty,
+        month: empty,
+        switches: [],
+        threshold: 100,
+        rotation,
+        asOf: rotation.asOf,
+      })
+      expect(status.generatedAt).toBe(rotation.asOf)
+      expect(status.rotation).toBe(rotation)
+      expect(status.rotation?.accounts).toEqual(rotation.accounts)
+    } finally {
+      Date.now = realNow
+    }
+
+    const before = Date.now()
+    const plain = buildStatus({
+      dataDir: "/data",
+      owner: "alice",
+      machineID: "mch_test",
+      accounts,
+      state,
+      quotas,
+      cooldowns,
+      today: empty,
+      month: empty,
+      switches: [],
+      threshold: 100,
+    })
+    const after = Date.now()
+    expect("rotation" in plain).toBe(false)
+    expect(plain.generatedAt).toBeGreaterThanOrEqual(before)
+    expect(plain.generatedAt).toBeLessThanOrEqual(after)
   })
 
   test("small formatting helpers", () => {

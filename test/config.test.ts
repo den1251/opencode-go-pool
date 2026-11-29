@@ -47,4 +47,13 @@ describe("portable paths", () => {
     expect(settings().dashboard).toBe(false)
     expect(settings({ dashboard: true }).dashboard).toBe(true)
   })
+
+  test("strategy normalizes to sticky unless earliest-reset is requested", () => {
+    type Options = Parameters<typeof settings>[0]
+    expect(settings().strategy).toBe("sticky")
+    expect(settings({ strategy: "sticky" }).strategy).toBe("sticky")
+    expect(settings({ strategy: "earliest-reset" }).strategy).toBe("earliest-reset")
+    expect(settings({ strategy: "round-robin" } as unknown as Options).strategy).toBe("sticky")
+    expect(settings({ strategy: 42 } as unknown as Options).strategy).toBe("sticky")
+  })
 })

@@ -132,6 +132,22 @@ export interface SwitchEntry {
   reason: string
 }
 
+export type RotationSource = "quota" | "stale" | "missing" | "error" | "reset-passed"
+
+export interface RotationAccountView {
+  id: string
+  monthlyResetAt: number | null
+  remaining: number | null
+  position: number
+  source: RotationSource
+}
+
+export interface RotationView {
+  strategy: "earliest-reset"
+  asOf: number
+  accounts: RotationAccountView[]
+}
+
 export interface Status {
   version: 1
   /** Setup finished; quota and dashboard availability are independent. Absent on older snapshots. */
@@ -149,6 +165,7 @@ export interface Status {
   today: Aggregate
   month: Aggregate
   switches: SwitchEntry[]
+  rotation?: RotationView
   dashboard?: { url: string; port: number } | undefined
   lastError?: string | undefined
 }
@@ -171,6 +188,7 @@ export interface ClearFilter {
 export interface PluginOptions {
   dataDir?: string
   owner?: string
+  strategy?: "sticky" | "earliest-reset"
   switchAtPercent?: number
   refreshSeconds?: number
   dashboard?: boolean

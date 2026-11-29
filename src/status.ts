@@ -6,6 +6,7 @@ import type {
   CooldownCache,
   ModelUsage,
   QuotaCache,
+  RotationView,
   Status,
   SwitchEntry,
   Tokens,
@@ -28,6 +29,8 @@ export interface StatusInput {
   dashboard?: { url: string; port: number }
   threshold: number
   lastError?: string
+  rotation?: RotationView
+  asOf?: number
   ready?: boolean
 }
 
@@ -35,7 +38,7 @@ const epoch = Math.floor(performance.timeOrigin * 1000)
 let revision = 0
 
 export function buildStatus(input: StatusInput): Status {
-  const now = Date.now()
+  const now = input.asOf ?? Date.now()
   const accounts: AccountStatus[] = input.state.order.flatMap((id) => {
     const account = input.accounts.find((item) => item.id === id)
     if (!account) return []
@@ -73,6 +76,7 @@ export function buildStatus(input: StatusInput): Status {
     today: input.today,
     month: input.month,
     switches: input.switches.slice(-10).reverse(),
+    ...(input.rotation ? { rotation: input.rotation } : {}),
     ...(input.dashboard ? { dashboard: input.dashboard } : {}),
     ...(input.lastError ? { lastError: input.lastError } : {}),
   }
