@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { win32 } from "node:path"
+import { join, win32 } from "node:path"
 import { configDirectory, defaultDataDirectory, paths, settings } from "../src/config"
 
 describe("portable paths", () => {
@@ -39,12 +39,21 @@ describe("portable paths", () => {
 
   test("paths are rooted at the data directory", () => {
     const result = paths("/data")
-    expect(result.status).toBe("/data/status.json")
-    expect(result.events).toBe("/data/events")
+    expect(result.status).toBe(join("/data", "status.json"))
+    expect(result.events).toBe(join("/data", "events"))
   })
 
   test("the dashboard is opt-in", () => {
     expect(settings().dashboard).toBe(false)
     expect(settings({ dashboard: true }).dashboard).toBe(true)
+  })
+
+  test("strategy normalizes to sticky unless earliest-reset is requested", () => {
+    type Options = Parameters<typeof settings>[0]
+    expect(settings().strategy).toBe("sticky")
+    expect(settings({ strategy: "sticky" }).strategy).toBe("sticky")
+    expect(settings({ strategy: "earliest-reset" }).strategy).toBe("earliest-reset")
+    expect(settings({ strategy: "round-robin" } as unknown as Options).strategy).toBe("sticky")
+    expect(settings({ strategy: 42 } as unknown as Options).strategy).toBe("sticky")
   })
 })
