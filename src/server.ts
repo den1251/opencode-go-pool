@@ -185,11 +185,22 @@ export default {
     const machineID = await resolveMachine(directory)
     let statusTimer: ReturnType<typeof setTimeout> | undefined
     let statusDue = Number.POSITIVE_INFINITY
+    let statusWrites = Promise.resolve()
+    let ready = false
+    let initialQuotaPass: Promise<void> | undefined
+    let finishStartup!: () => void
+    const startup = new Promise<void>((resolve) => {
+      finishStartup = resolve
+    })
+    let manualRefresh: Promise<Status> | undefined
     let discoveryTimer: ReturnType<typeof setTimeout> | undefined
     let discoveryAttempt = 0
     let lastReloadAt = 0
     let eventIterator: AsyncIterator<PluginEvent> | undefined
     let eventLoop: Promise<void> | undefined
+
+    // Registered before the network-bound startup work so a dialog can answer right away.
+    await registerRpc()
 
     async function loadAggregates() {
       const now = Date.now()
@@ -248,6 +259,7 @@ export default {
 
     function makeStatus(): Status {
       return buildStatus({
+        ready,
         dataDir: directory,
         owner,
         machineID,
@@ -264,7 +276,13 @@ export default {
       })
     }
 
-    async function writeCurrentStatus() {
+    function writeCurrentStatus() {
+      const write = statusWrites.then(persistCurrentStatus)
+      statusWrites = write.catch(() => {})
+      return write
+    }
+
+    async function persistCurrentStatus() {
       const marker = await readJson<{ at?: number }>(files.clearRequest)
       let reload =
         (typeof marker?.at === "number" && marker.at > aggregates.at) || Date.now() - aggregates.at > 3000
@@ -285,17 +303,28 @@ export default {
       return makeStatus()
     }
 
+    function refreshStatus() {
+      if (manualRefresh) return manualRefresh
+      const useStartupPass = !ready
+      manualRefresh = (async () => {
+        await startup
+        if (useStartupPass && initialQuotaPass) await initialQuotaPass
+        else await refreshAll(true)
+        aggregates = await loadAggregates()
+        await writeCurrentStatus()
+        return currentStatus()
+      })().finally(() => {
+        manualRefresh = undefined
+      })
+      return manualRefresh
+    }
+
     async function registerRpc() {
       if (!ctx.rpc) return
       try {
         const registration = await ctx.rpc.register(GoPool, {
           status: async () => currentStatus(),
-          refresh: async () => {
-            await refreshAll(true)
-            aggregates = await loadAggregates()
-            await writeCurrentStatus()
-            return currentStatus()
-          },
+          refresh: refreshStatus,
         })
         registrations.push(registration)
       } catch (error) {
@@ -352,7 +381,7 @@ export default {
         }
         state = await reconcileAccounts(files.accounts, directory, accounts)
         scheduleStatus(50)
-        void refreshAll(true).catch((error) => logger.error("failed to refresh quotas", error))
+        return { quotaPass: refreshAll(true).catch((error) => logger.error("failed to refresh quotas", error)) }
       } catch (error) {
         logger.error("failed to discover accounts", error)
       }
@@ -780,15 +809,9 @@ export default {
       try {
         const dashboard = await startDashboard({
           port: config.dashboardPort,
-          getStatus: async () => {
-            if (Date.now() - aggregates.at > 3000) aggregates = await loadAggregates()
-            await currentOwner()
-            return makeStatus()
-          },
+          getStatus: currentStatus,
           refresh: async () => {
-            await refreshAll(true)
-            aggregates = await loadAggregates()
-            await writeCurrentStatus()
+            await refreshStatus()
           },
           clear: async (filter) => {
             const result = await clearUsage(files.events, filter)
@@ -819,16 +842,18 @@ export default {
     try {
       await loadPricing()
       await pruneUsage(files.events).catch(() => {})
-      await reloadAccounts()
+      initialQuotaPass = (await reloadAccounts())?.quotaPass
       if (accounts.length === 0) logger.warn("no OpenCode Go connections found yet")
       await registerHooks()
-      await registerRpc()
       await startDashboardIfEnabled()
       startEventLoop()
-      await writeCurrentStatus().catch((error) => logger.error("failed to write initial status", error))
     } catch (error) {
       logger.error("setup failed", error)
+    } finally {
+      ready = true
+      finishStartup()
     }
+    await writeCurrentStatus().catch((error) => logger.error("failed to write initial status", error))
 
     return async () => {
       stopped = true

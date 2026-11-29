@@ -28,7 +28,11 @@ export interface StatusInput {
   dashboard?: { url: string; port: number }
   threshold: number
   lastError?: string
+  ready?: boolean
 }
+
+const epoch = Math.floor(performance.timeOrigin * 1000)
+let revision = 0
 
 export function buildStatus(input: StatusInput): Status {
   const now = Date.now()
@@ -57,6 +61,9 @@ export function buildStatus(input: StatusInput): Status {
 
   return {
     version: 1,
+    ready: input.ready ?? true,
+    epoch,
+    revision: ++revision,
     generatedAt: now,
     dataDir: input.dataDir,
     owner: input.owner,

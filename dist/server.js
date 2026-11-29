@@ -1025,6 +1025,8 @@ async function selectAccount(input) {
 }
 
 // src/status.ts
+var epoch = Math.floor(performance.timeOrigin * 1000);
+var revision = 0;
 function buildStatus(input) {
   const now = Date.now();
   const accounts = input.state.order.flatMap((id) => {
@@ -1052,6 +1054,9 @@ function buildStatus(input) {
   });
   return {
     version: 1,
+    ready: input.ready ?? true,
+    epoch,
+    revision: ++revision,
     generatedAt: now,
     dataDir: input.dataDir,
     owner: input.owner,
@@ -1336,11 +1341,20 @@ var server_default = {
     const machineID = await resolveMachine(directory);
     let statusTimer;
     let statusDue = Number.POSITIVE_INFINITY;
+    let statusWrites = Promise.resolve();
+    let ready = false;
+    let initialQuotaPass;
+    let finishStartup;
+    const startup = new Promise((resolve) => {
+      finishStartup = resolve;
+    });
+    let manualRefresh;
     let discoveryTimer;
     let discoveryAttempt = 0;
     let lastReloadAt = 0;
     let eventIterator;
     let eventLoop;
+    await registerRpc();
     async function loadAggregates() {
       const now = Date.now();
       const [today, month] = await Promise.all([
@@ -1401,6 +1415,7 @@ var server_default = {
     }
     function makeStatus() {
       return buildStatus({
+        ready,
         dataDir: directory,
         owner,
         machineID,
@@ -1416,7 +1431,12 @@ var server_default = {
         ...lastError ? { lastError } : {}
       });
     }
-    async function writeCurrentStatus() {
+    function writeCurrentStatus() {
+      const write = statusWrites.then(persistCurrentStatus);
+      statusWrites = write.catch(() => {});
+      return write;
+    }
+    async function persistCurrentStatus() {
       const marker = await readJson(files.clearRequest);
       let reload = typeof marker?.at === "number" && marker.at > aggregates.at || Date.now() - aggregates.at > 3000;
       if (!reload) {
@@ -1436,18 +1456,31 @@ var server_default = {
       await currentOwner();
       return makeStatus();
     }
+    function refreshStatus() {
+      if (manualRefresh)
+        return manualRefresh;
+      const useStartupPass = !ready;
+      manualRefresh = (async () => {
+        await startup;
+        if (useStartupPass && initialQuotaPass)
+          await initialQuotaPass;
+        else
+          await refreshAll(true);
+        aggregates = await loadAggregates();
+        await writeCurrentStatus();
+        return currentStatus();
+      })().finally(() => {
+        manualRefresh = undefined;
+      });
+      return manualRefresh;
+    }
     async function registerRpc() {
       if (!ctx.rpc)
         return;
       try {
         const registration = await ctx.rpc.register(GoPool, {
           status: async () => currentStatus(),
-          refresh: async () => {
-            await refreshAll(true);
-            aggregates = await loadAggregates();
-            await writeCurrentStatus();
-            return currentStatus();
-          }
+          refresh: refreshStatus
         });
         registrations.push(registration);
       } catch (error) {
@@ -1500,7 +1533,7 @@ var server_default = {
         }
         state = await reconcileAccounts(files.accounts, directory, accounts);
         scheduleStatus(50);
-        refreshAll(true).catch((error) => logger.error("failed to refresh quotas", error));
+        return { quotaPass: refreshAll(true).catch((error) => logger.error("failed to refresh quotas", error)) };
       } catch (error) {
         logger.error("failed to discover accounts", error);
       }
@@ -1914,16 +1947,9 @@ var server_default = {
       try {
         const dashboard = await startDashboard({
           port: config.dashboardPort,
-          getStatus: async () => {
-            if (Date.now() - aggregates.at > 3000)
-              aggregates = await loadAggregates();
-            await currentOwner();
-            return makeStatus();
-          },
+          getStatus: currentStatus,
           refresh: async () => {
-            await refreshAll(true);
-            aggregates = await loadAggregates();
-            await writeCurrentStatus();
+            await refreshStatus();
           },
           clear: async (filter) => {
             const result = await clearUsage(files.events, filter);
@@ -1949,17 +1975,19 @@ var server_default = {
     try {
       await loadPricing();
       await pruneUsage(files.events).catch(() => {});
-      await reloadAccounts();
+      initialQuotaPass = (await reloadAccounts())?.quotaPass;
       if (accounts.length === 0)
         logger.warn("no OpenCode Go connections found yet");
       await registerHooks();
-      await registerRpc();
       await startDashboardIfEnabled();
       startEventLoop();
-      await writeCurrentStatus().catch((error) => logger.error("failed to write initial status", error));
     } catch (error) {
       logger.error("setup failed", error);
+    } finally {
+      ready = true;
+      finishStartup();
     }
+    await writeCurrentStatus().catch((error) => logger.error("failed to write initial status", error));
     return async () => {
       stopped = true;
       if (statusTimer)
