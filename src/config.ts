@@ -55,6 +55,7 @@ export const DEFAULT_UPSTREAM = "https://opencode.ai"
 export function settings(options?: PluginOptions) {
   return {
     owner: options?.owner,
+    strategy: options?.strategy === "earliest-reset" ? "earliest-reset" : "sticky",
     switchAtPercent: clamp(options?.switchAtPercent ?? 100, 1, 100),
     refreshSeconds: Math.max(1, options?.refreshSeconds ?? 60),
     dashboard: options?.dashboard ?? false,

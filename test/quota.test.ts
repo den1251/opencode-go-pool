@@ -1,8 +1,29 @@
 import { describe, expect, test } from "bun:test"
+import { join } from "node:path"
+import { readQuotaCache, writeQuotaCache } from "../src/cache-store"
 import { fetchQuota, isExhausted, limitingReset, nextReset, parseQuota, quotaFresh, windows } from "../src/quota"
-import { account } from "./helpers"
+import { account, cleanup, tempDir } from "./helpers"
 
 const now = Date.now()
+
+test("quota cache skips transient failures and merges authoritative account writes", async () => {
+  const dir = await tempDir("quota-cache")
+  const file = join(dir, "quota.json")
+  const good = parseQuota({ usage: { monthly: { percent: 100, resetsAt: now + 86_400_000 } } })
+  const transient = { fetchedAt: now + 1, error: "usage request failed: timeout" }
+  const hard = { fetchedAt: now + 2, error: "no Go subscription (403)" }
+  try {
+    await writeQuotaCache(file, dir, "a", transient)
+    expect(await Bun.file(file).exists()).toBe(false)
+    await Promise.all([writeQuotaCache(file, dir, "a", good), writeQuotaCache(file, dir, "b", hard)])
+    const before = await Bun.file(file).text()
+    await writeQuotaCache(file, dir, "a", transient)
+    expect(await Bun.file(file).text()).toBe(before)
+    expect((await readQuotaCache(file)).accounts).toEqual({ a: good, b: hard })
+  } finally {
+    await cleanup(dir)
+  }
+})
 
 describe("quota parsing", () => {
   test("parses all three windows", () => {
