@@ -134,6 +134,12 @@ export interface SwitchEntry {
 
 export interface Status {
   version: 1
+  /** Setup finished; quota and dashboard availability are independent. Absent on older snapshots. */
+  ready?: boolean
+  /** Server process start time in microseconds; absent on older snapshots. */
+  epoch?: number
+  /** Monotonic within an epoch; absent on older snapshots. */
+  revision?: number
   generatedAt: number
   dataDir: string
   owner: string
