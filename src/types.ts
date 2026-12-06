@@ -123,6 +123,7 @@ export interface AccountStatus {
   quota: QuotaSnapshot | null
   today: { cost: number; tokens: Tokens; allowance: number }
   month: { cost: number; tokens: Tokens; allowance: number }
+  total: { cost: number; tokens: Tokens; allowance: number }
 }
 
 export interface SwitchEntry {
@@ -142,9 +143,17 @@ export interface Status {
   accounts: AccountStatus[]
   today: Aggregate
   month: Aggregate
+  total: Aggregate
   switches: SwitchEntry[]
   dashboard?: { url: string; port: number } | undefined
   lastError?: string | undefined
+}
+
+export interface LifetimeArchive {
+  version: 1
+  updatedAt: number
+  days: string[]
+  aggregate: Aggregate
 }
 
 export interface DashboardInfo {

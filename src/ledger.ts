@@ -1,9 +1,27 @@
 import { link, mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
-import { join } from "node:path"
-import type { AccountUsage, Aggregate, Tokens, UsageEntry } from "./types"
+import { dirname, join } from "node:path"
+import { readJson, withLock, writeJsonAtomic } from "./fs-utils"
+import type { AccountUsage, Aggregate, LifetimeArchive, Tokens, UsageEntry } from "./types"
 
 export const EMPTY_TOKENS: Tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }
+
+export function emptyAggregate(since = 0): Aggregate {
+  return {
+    since,
+    entries: 0,
+    estimated: 0,
+    cost: 0,
+    listCost: 0,
+    allowance: 0,
+    charged: 0,
+    tokens: { ...EMPTY_TOKENS },
+    models: [],
+    accounts: {},
+    owners: {},
+    billing: {},
+  }
+}
 
 export function normalizeTokens(value: unknown): Tokens {
   const tokens = (value ?? {}) as Record<string, unknown>
@@ -46,27 +64,17 @@ export async function recordUsage(directory: string, entry: UsageEntry): Promise
   }
 }
 
-export async function aggregateUsage(directory: string, options: { month?: string; day?: string } = {}): Promise<Aggregate> {
+export async function aggregateUsage(
+  directory: string,
+  options: { month?: string; day?: string; skipDays?: Set<string> } = {},
+): Promise<Aggregate> {
   const prefix = options.day ?? options.month ?? ""
   const since = options.day
     ? Date.parse(`${options.day}T00:00:00.000Z`)
     : options.month
       ? Date.parse(`${options.month}-01T00:00:00.000Z`)
       : 0
-  const aggregate: Aggregate = {
-    since,
-    entries: 0,
-    estimated: 0,
-    cost: 0,
-    listCost: 0,
-    allowance: 0,
-    charged: 0,
-    tokens: { ...EMPTY_TOKENS },
-    models: [],
-    accounts: {},
-    owners: {},
-    billing: {},
-  }
+  const aggregate = emptyAggregate(since)
 
   let names: string[]
   try {
@@ -78,6 +86,7 @@ export async function aggregateUsage(directory: string, options: { month?: strin
 
   for (const name of names) {
     if (!name.endsWith(".json") || !name.startsWith(prefix)) continue
+    if (options.skipDays?.has(name.slice(0, 10))) continue
     let entry: UsageEntry
     try {
       entry = JSON.parse(await readFile(join(directory, name), "utf8")) as UsageEntry
@@ -161,7 +170,75 @@ export function addTokens(target: Tokens, value: Tokens) {
   target.cacheWrite += value.cacheWrite
 }
 
-export async function pruneUsage(directory: string, keepDays = 120) {
+export function mergeAggregates(target: Aggregate, source: Aggregate) {
+  target.since = target.since || source.since
+  target.entries += source.entries
+  target.estimated += source.estimated
+  target.cost += source.cost
+  target.listCost += source.listCost
+  target.allowance += source.allowance
+  target.charged += source.charged
+  addTokens(target.tokens, source.tokens)
+  for (const [name, count] of Object.entries(source.billing)) {
+    target.billing[name] = (target.billing[name] ?? 0) + count
+  }
+  for (const [id, value] of Object.entries(source.accounts)) {
+    mergeAccount(target.accounts, id, value)
+  }
+  for (const [owner, value] of Object.entries(source.owners)) {
+    mergeAccount(target.owners, owner, value)
+  }
+  for (const value of source.models) {
+    const existing = target.models.find((item) => item.providerID === value.providerID && item.model === value.model)
+    if (!existing) {
+      target.models.push({ ...value })
+      continue
+    }
+    existing.requests += value.requests
+    existing.cost += value.cost
+    existing.listCost += value.listCost
+    existing.allowance += value.allowance
+    addTokens(existing, value)
+    if (!existing.modelName && value.modelName) existing.modelName = value.modelName
+  }
+  target.models.sort((left, right) => right.cost - left.cost || right.requests - left.requests)
+}
+
+function mergeAccount(target: Record<string, AccountUsage>, id: string, source: AccountUsage) {
+  const account = target[id] ?? emptyUsage()
+  account.requests += source.requests
+  account.cost += source.cost
+  account.listCost += source.listCost
+  account.allowance += source.allowance
+  account.charged += source.charged
+  addTokens(account.tokens, source.tokens)
+  target[id] = account
+}
+
+export async function readLifetime(file: string): Promise<LifetimeArchive> {
+  const value = await readJson<LifetimeArchive>(file)
+  if (!value || !value.aggregate || !Array.isArray(value.days)) {
+    return { version: 1, updatedAt: 0, days: [], aggregate: emptyAggregate() }
+  }
+  return value
+}
+
+export async function writeLifetime(file: string, value: LifetimeArchive) {
+  await writeJsonAtomic(file, value, 0o600)
+}
+
+export async function totalUsage(directory: string, archiveFile: string): Promise<Aggregate> {
+  return withLock(dirname(archiveFile), "lifetime", async () => {
+    const archive = await readLifetime(archiveFile)
+    const retained = await aggregateUsage(directory, { skipDays: new Set(archive.days) })
+    const total = emptyAggregate()
+    mergeAggregates(total, archive.aggregate)
+    mergeAggregates(total, retained)
+    return total
+  })
+}
+
+export async function pruneUsage(directory: string, keepDays = 120, archiveFile?: string) {
   const cutoff = Date.now() - keepDays * 24 * 60 * 60 * 1000
   const cutoffDay = dayKey(cutoff)
   let names: string[]
@@ -170,9 +247,31 @@ export async function pruneUsage(directory: string, keepDays = 120) {
   } catch {
     return
   }
-  for (const name of names) {
+  const old = names.filter((name) => {
+    if (!name.endsWith(".json")) return false
     const day = name.slice(0, 10)
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day >= cutoffDay) continue
-    await unlink(join(directory, name)).catch(() => {})
+    return /^\d{4}-\d{2}-\d{2}$/.test(day) && day < cutoffDay
+  })
+  if (old.length === 0) return
+
+  if (!archiveFile) {
+    for (const name of old) await unlink(join(directory, name)).catch(() => {})
+    return
   }
+
+  await withLock(dirname(archiveFile), "lifetime", async () => {
+    const archive = await readLifetime(archiveFile)
+    const archived = new Set(archive.days)
+    const days = [...new Set(old.map((name) => name.slice(0, 10)))].sort()
+    for (const day of days) {
+      if (archived.has(day)) continue
+      mergeAggregates(archive.aggregate, await aggregateUsage(directory, { day }))
+      archive.days.push(day)
+      archived.add(day)
+    }
+    archive.days.sort()
+    archive.updatedAt = Date.now()
+    await writeLifetime(archiveFile, archive)
+    for (const name of old) await unlink(join(directory, name)).catch(() => {})
+  })
 }

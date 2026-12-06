@@ -59,12 +59,14 @@ function modelHeader() {
 export function usageLines(status: Status | undefined) {
   if (!status) return ["Loading OpenCode Go usage…"]
   const account = activeAccount(status)
+  const total = status.total ?? status.month
   const lines = [
     `OpenCode Go Pool — ${status.accounts.length} account(s)`,
     `Active: ${account ? `${account.label} (${account.keyHint})` : "none"}`,
     `Quota: ${quotaLine(account)}`,
     `Today: ${money(status.today.cost)} list · ${planText(status.today.allowance)} · ${status.today.entries} request(s)`,
     `Month: ${money(status.month.cost)} list · ${planText(status.month.allowance)} · ${status.month.entries} request(s)`,
+    `All time: ${money(total.cost)} list · ${planText(total.allowance)} · ${total.entries} request(s)`,
   ]
 
   if (status.today.models.length > 0) {

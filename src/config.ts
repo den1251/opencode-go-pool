@@ -41,6 +41,7 @@ export function paths(directory: string) {
     quota: join(directory, "quota.json"),
     cooldown: join(directory, "cooldown.json"),
     status: join(directory, "status.json"),
+    lifetime: join(directory, "lifetime.json"),
     switches: join(directory, "switches.json"),
     dashboard: join(directory, "dashboard.json"),
     clearRequest: join(directory, "clear-request.json"),

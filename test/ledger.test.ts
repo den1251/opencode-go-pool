@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { readdir } from "node:fs/promises"
+import { readdir, mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import type { Aggregate, UsageEntry } from "../src/types"
-import { aggregateUsage, applyEntry, dayKey, monthKey, normalizeTokens, pruneUsage, recordUsage } from "../src/ledger"
+import { aggregateUsage, applyEntry, dayKey, monthKey, normalizeTokens, pruneUsage, recordUsage, totalUsage } from "../src/ledger"
 import { clearUsage, matchesFilter, readUsageEntries } from "../src/clear"
 import { aggregate, cleanup, tempDir, tokens } from "./helpers"
 
@@ -138,6 +138,31 @@ describe("ledger", () => {
     expect(names.some((name) => name.startsWith("2020-01-01"))).toBe(false)
     expect(names.some((name) => name.startsWith("2026-11-10"))).toBe(true)
   })
+
+  test("keeps all-time totals after old events are pruned", async () => {
+    const root = await directory()
+    const events = join(root, "events")
+    const lifetime = join(root, "lifetime.json")
+    await mkdir(events, { recursive: true })
+    await recordUsage(events, entry({ id: "old", ts: Date.parse("2020-01-01T00:00:00.000Z"), cost: 0.5 }))
+    await recordUsage(events, entry({ id: "new", ts: Date.parse("2026-11-10T00:00:00.000Z"), cost: 0.25 }))
+
+    const before = await totalUsage(events, lifetime)
+    expect(before.entries).toBe(2)
+    expect(before.cost).toBe(0.75)
+    expect(before.accounts.a?.requests).toBe(2)
+
+    await pruneUsage(events, 30, lifetime)
+    expect((await readdir(events)).some((name) => name.startsWith("2020-01-01"))).toBe(false)
+
+    const after = await totalUsage(events, lifetime)
+    expect(after.entries).toBe(2)
+    expect(after.cost).toBe(0.75)
+    expect(after.models[0]?.requests).toBe(2)
+
+    await pruneUsage(events, 30, lifetime)
+    expect((await totalUsage(events, lifetime)).entries).toBe(2)
+  })
 })
 
 describe("clear and export filters", () => {
@@ -165,5 +190,20 @@ describe("clear and export filters", () => {
 
   test("clearing a missing directory is a no-op", async () => {
     expect(await clearUsage(join("/tmp/opencode", "nope"), { all: true })).toEqual({ removed: 0, matched: 0 })
+  })
+
+  test("clearing all usage removes the lifetime archive", async () => {
+    const root = await directory()
+    const events = join(root, "events")
+    const lifetime = join(root, "lifetime.json")
+    await mkdir(events, { recursive: true })
+    await recordUsage(events, entry({ id: "old", ts: Date.parse("2020-01-01T00:00:00.000Z") }))
+    await recordUsage(events, entry({ id: "new" }))
+    await pruneUsage(events, 30, lifetime)
+    expect((await totalUsage(events, lifetime)).entries).toBe(2)
+
+    expect(await clearUsage(events, { all: true }, lifetime)).toEqual({ removed: 1, matched: 1 })
+    expect((await totalUsage(events, lifetime)).entries).toBe(0)
+    expect((await readdir(root)).includes("lifetime.json")).toBe(false)
   })
 })

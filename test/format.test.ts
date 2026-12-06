@@ -62,6 +62,24 @@ function status() {
       ],
       accounts: { a: accountUsage({ requests: 3, cost: 1.5, allowance: 0.5, tokens: tokens({ input: 200, output: 40 }) }) },
     }),
+    total: aggregate({
+      entries: 5,
+      cost: 2.5,
+      allowance: 0.75,
+      tokens: tokens({ input: 300, output: 60 }),
+      models: [
+        modelUsage({
+          model: "deepseek-v4.1-flash",
+          modelName: "DeepSeek V4.1 Flash 1017",
+          requests: 5,
+          cost: 2.5,
+          allowance: 0.75,
+          input: 300,
+          output: 60,
+        }),
+      ],
+      accounts: { a: accountUsage({ requests: 5, cost: 2.5, allowance: 0.75, tokens: tokens({ input: 300, output: 60 }) }) },
+    }),
     switches: [],
     threshold: 100,
   })
@@ -97,6 +115,7 @@ describe("format", () => {
     expect(lines[0]).toContain("OpenCode Go Pool — 1 account(s)")
     expect(lines).toContain("Models today")
     expect(lines.join("\n")).toContain("$0.75 list")
+    expect(lines.join("\n")).toContain("All time: $2.50 list · plan $0.75 · 5 request(s)")
     expect(usageLines(undefined)).toEqual(["Loading OpenCode Go usage…"])
   })
 })

@@ -218,7 +218,9 @@ function matchesFilter(entry, filter) {
     return false;
   return filter.owner !== undefined || filter.accountID !== undefined || filter.day !== undefined || filter.month !== undefined;
 }
-async function clearUsage(directory, filter) {
+async function clearUsage(directory, filter, lifetimeFile) {
+  if (filter.all && lifetimeFile)
+    await unlink2(lifetimeFile).catch(() => {});
   let names;
   try {
     names = await readdir(directory);
@@ -285,6 +287,7 @@ function paths(directory) {
     quota: join3(directory, "quota.json"),
     cooldown: join3(directory, "cooldown.json"),
     status: join3(directory, "status.json"),
+    lifetime: join3(directory, "lifetime.json"),
     switches: join3(directory, "switches.json"),
     dashboard: join3(directory, "dashboard.json"),
     clearRequest: join3(directory, "clear-request.json"),
@@ -639,6 +642,7 @@ function render(status) {
     ["Month list", money(status.month.cost), plural(status.month.entries, "request")],
     ["Month plan", status.month.allowance > 0 ? money(status.month.allowance) : "n/a", "OpenCode Go allowance"],
     ["Today", money(status.today.cost), plural(status.today.entries, "request")],
+    ["All time", money(status.total.cost), plural(status.total.entries, "request")],
     ["Active account", active ? active.label : "none", active ? active.keyHint : "add an account"],
   ].map(([label, value, note]) => '<div class="stat"><div class="label">' + label + '</div><div class="value">' + escapeHTML(value) + '</div><div class="note">' + escapeHTML(note) + '</div></div>').join("");
 
@@ -758,8 +762,24 @@ async function resolveMachine(directory) {
 // src/ledger.ts
 import { link, mkdir as mkdir2, readdir as readdir2, readFile as readFile3, unlink as unlink3, writeFile as writeFile2 } from "node:fs/promises";
 import { randomUUID as randomUUID3 } from "node:crypto";
-import { join as join6 } from "node:path";
+import { dirname as dirname2, join as join6 } from "node:path";
 var EMPTY_TOKENS = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
+function emptyAggregate(since = 0) {
+  return {
+    since,
+    entries: 0,
+    estimated: 0,
+    cost: 0,
+    listCost: 0,
+    allowance: 0,
+    charged: 0,
+    tokens: { ...EMPTY_TOKENS },
+    models: [],
+    accounts: {},
+    owners: {},
+    billing: {}
+  };
+}
 function normalizeTokens(value) {
   const tokens = value ?? {};
   const cache = tokens.cache ?? {};
@@ -801,20 +821,7 @@ async function recordUsage(directory, entry) {
 async function aggregateUsage(directory, options = {}) {
   const prefix = options.day ?? options.month ?? "";
   const since = options.day ? Date.parse(`${options.day}T00:00:00.000Z`) : options.month ? Date.parse(`${options.month}-01T00:00:00.000Z`) : 0;
-  const aggregate = {
-    since,
-    entries: 0,
-    estimated: 0,
-    cost: 0,
-    listCost: 0,
-    allowance: 0,
-    charged: 0,
-    tokens: { ...EMPTY_TOKENS },
-    models: [],
-    accounts: {},
-    owners: {},
-    billing: {}
-  };
+  const aggregate = emptyAggregate(since);
   let names;
   try {
     names = await readdir2(directory);
@@ -825,6 +832,8 @@ async function aggregateUsage(directory, options = {}) {
   }
   for (const name of names) {
     if (!name.endsWith(".json") || !name.startsWith(prefix))
+      continue;
+    if (options.skipDays?.has(name.slice(0, 10)))
       continue;
     let entry;
     try {
@@ -903,7 +912,71 @@ function addTokens(target, value) {
   target.cacheRead += value.cacheRead;
   target.cacheWrite += value.cacheWrite;
 }
-async function pruneUsage(directory, keepDays = 120) {
+function mergeAggregates(target, source) {
+  target.since = target.since || source.since;
+  target.entries += source.entries;
+  target.estimated += source.estimated;
+  target.cost += source.cost;
+  target.listCost += source.listCost;
+  target.allowance += source.allowance;
+  target.charged += source.charged;
+  addTokens(target.tokens, source.tokens);
+  for (const [name, count] of Object.entries(source.billing)) {
+    target.billing[name] = (target.billing[name] ?? 0) + count;
+  }
+  for (const [id, value] of Object.entries(source.accounts)) {
+    mergeAccount(target.accounts, id, value);
+  }
+  for (const [owner, value] of Object.entries(source.owners)) {
+    mergeAccount(target.owners, owner, value);
+  }
+  for (const value of source.models) {
+    const existing = target.models.find((item) => item.providerID === value.providerID && item.model === value.model);
+    if (!existing) {
+      target.models.push({ ...value });
+      continue;
+    }
+    existing.requests += value.requests;
+    existing.cost += value.cost;
+    existing.listCost += value.listCost;
+    existing.allowance += value.allowance;
+    addTokens(existing, value);
+    if (!existing.modelName && value.modelName)
+      existing.modelName = value.modelName;
+  }
+  target.models.sort((left, right) => right.cost - left.cost || right.requests - left.requests);
+}
+function mergeAccount(target, id, source) {
+  const account = target[id] ?? emptyUsage();
+  account.requests += source.requests;
+  account.cost += source.cost;
+  account.listCost += source.listCost;
+  account.allowance += source.allowance;
+  account.charged += source.charged;
+  addTokens(account.tokens, source.tokens);
+  target[id] = account;
+}
+async function readLifetime(file) {
+  const value = await readJson(file);
+  if (!value || !value.aggregate || !Array.isArray(value.days)) {
+    return { version: 1, updatedAt: 0, days: [], aggregate: emptyAggregate() };
+  }
+  return value;
+}
+async function writeLifetime(file, value) {
+  await writeJsonAtomic(file, value, 384);
+}
+async function totalUsage(directory, archiveFile) {
+  return withLock(dirname2(archiveFile), "lifetime", async () => {
+    const archive = await readLifetime(archiveFile);
+    const retained = await aggregateUsage(directory, { skipDays: new Set(archive.days) });
+    const total = emptyAggregate();
+    mergeAggregates(total, archive.aggregate);
+    mergeAggregates(total, retained);
+    return total;
+  });
+}
+async function pruneUsage(directory, keepDays = 120, archiveFile) {
   const cutoff = Date.now() - keepDays * 24 * 60 * 60 * 1000;
   const cutoffDay = dayKey(cutoff);
   let names;
@@ -912,12 +985,36 @@ async function pruneUsage(directory, keepDays = 120) {
   } catch {
     return;
   }
-  for (const name of names) {
+  const old = names.filter((name) => {
+    if (!name.endsWith(".json"))
+      return false;
     const day = name.slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day >= cutoffDay)
-      continue;
-    await unlink3(join6(directory, name)).catch(() => {});
+    return /^\d{4}-\d{2}-\d{2}$/.test(day) && day < cutoffDay;
+  });
+  if (old.length === 0)
+    return;
+  if (!archiveFile) {
+    for (const name of old)
+      await unlink3(join6(directory, name)).catch(() => {});
+    return;
   }
+  await withLock(dirname2(archiveFile), "lifetime", async () => {
+    const archive = await readLifetime(archiveFile);
+    const archived = new Set(archive.days);
+    const days = [...new Set(old.map((name) => name.slice(0, 10)))].sort();
+    for (const day of days) {
+      if (archived.has(day))
+        continue;
+      mergeAggregates(archive.aggregate, await aggregateUsage(directory, { day }));
+      archive.days.push(day);
+      archived.add(day);
+    }
+    archive.days.sort();
+    archive.updatedAt = Date.now();
+    await writeLifetime(archiveFile, archive);
+    for (const name of old)
+      await unlink3(join6(directory, name)).catch(() => {});
+  });
 }
 
 // src/state-store.ts
@@ -1033,6 +1130,7 @@ function buildStatus(input) {
       return [];
     const today = input.today.accounts[id] ?? emptyUsage();
     const month = input.month.accounts[id] ?? emptyUsage();
+    const total = (input.total ?? input.month).accounts[id] ?? emptyUsage();
     const cooldownUntil = input.cooldowns.accounts[id] ?? null;
     return [
       {
@@ -1046,7 +1144,8 @@ function buildStatus(input) {
         cooldownUntil: cooldownUntil !== null && cooldownUntil > now ? cooldownUntil : null,
         quota: input.quotas.accounts[id] ?? null,
         today: { cost: today.cost, tokens: today.tokens, allowance: today.allowance },
-        month: { cost: month.cost, tokens: month.tokens, allowance: month.allowance }
+        month: { cost: month.cost, tokens: month.tokens, allowance: month.allowance },
+        total: { cost: total.cost, tokens: total.tokens, allowance: total.allowance }
       }
     ];
   });
@@ -1060,6 +1159,7 @@ function buildStatus(input) {
     accounts,
     today: input.today,
     month: input.month,
+    total: input.total ?? input.month,
     switches: input.switches.slice(-10).reverse(),
     ...input.dashboard ? { dashboard: input.dashboard } : {},
     ...input.lastError ? { lastError: input.lastError } : {}
@@ -1343,11 +1443,12 @@ var server_default = {
     let eventLoop;
     async function loadAggregates() {
       const now = Date.now();
-      const [today, month] = await Promise.all([
+      const [today, month, total] = await Promise.all([
         aggregateUsage(files.events, { day: dayKey(now) }),
-        aggregateUsage(files.events, { month: monthKey(now) })
+        aggregateUsage(files.events, { month: monthKey(now) }),
+        totalUsage(files.events, files.lifetime)
       ]);
-      return { at: now, day: dayKey(now), monthKey: monthKey(now), today, month };
+      return { at: now, day: dayKey(now), monthKey: monthKey(now), today, month, total };
     }
     async function loadPricing(force = false) {
       if (!force && Date.now() - pricingAt < 5 * 60000)
@@ -1410,6 +1511,7 @@ var server_default = {
         cooldowns,
         today: aggregates.today,
         month: aggregates.month,
+        total: aggregates.total,
         switches,
         ...dashboardRef.value ? { dashboard: { url: dashboardRef.value.url, port: dashboardRef.value.port } } : {},
         threshold: config.switchAtPercent,
@@ -1868,6 +1970,7 @@ var server_default = {
       } else {
         applyEntry(aggregates.today, entry);
         applyEntry(aggregates.month, entry);
+        applyEntry(aggregates.total, entry);
       }
       scheduleStatus();
     }
@@ -1926,7 +2029,7 @@ var server_default = {
             await writeCurrentStatus();
           },
           clear: async (filter) => {
-            const result = await clearUsage(files.events, filter);
+            const result = await clearUsage(files.events, filter, files.lifetime);
             aggregates = await loadAggregates();
             await writeCurrentStatus();
             return result;
@@ -1948,7 +2051,8 @@ var server_default = {
     }
     try {
       await loadPricing();
-      await pruneUsage(files.events).catch(() => {});
+      await pruneUsage(files.events, 120, files.lifetime).catch(() => {});
+      aggregates = await loadAggregates();
       await reloadAccounts();
       if (accounts.length === 0)
         logger.warn("no OpenCode Go connections found yet");

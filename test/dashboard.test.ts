@@ -22,6 +22,7 @@ function status(owner = "alice"): Status {
     accounts: [],
     today: aggregate(),
     month: aggregate(),
+    total: aggregate(),
     switches: [],
   }
 }

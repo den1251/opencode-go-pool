@@ -40,6 +40,14 @@ const month: Aggregate = aggregate({
     bob: accountUsage({ requests: 1, cost: 0.2, listCost: 0.1, allowance: 0.05, tokens: tokens({ input: 10 }) }),
   },
 })
+const total: Aggregate = aggregate({
+  entries: 10,
+  cost: 4,
+  listCost: 3.8,
+  allowance: 1.1,
+  tokens: tokens({ input: 2000, output: 400 }),
+  accounts: { a: accountUsage({ requests: 10, cost: 4, listCost: 3.8, allowance: 1.1, tokens: tokens({ input: 2000, output: 400 }) }) },
+})
 
 describe("status", () => {
   test("builds account status with quota and spend", () => {
@@ -100,6 +108,7 @@ describe("status", () => {
       cooldowns,
       today: empty,
       month,
+      total,
       switches: [],
       threshold: 100,
       dashboard: { url: "http://127.0.0.1:1/?token=x", port: 1 },
@@ -110,6 +119,9 @@ describe("status", () => {
     expect(text).toContain("10.0%")
     expect(text).toContain("Today:")
     expect(text).toContain("This month:")
+    expect(text).toContain("All time:")
+    expect(text).toContain("$4.00")
+    expect(status.accounts[0]?.total.cost).toBe(4)
     expect(text).toContain("$0.4000 plan")
     expect(text).toContain("Models this month")
     expect(text).toContain("deepseek-v4")

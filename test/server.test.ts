@@ -224,6 +224,8 @@ describe("plugin integration", () => {
     expect(status.owner).toBe("alice")
     expect(status.month.cost).toBe(0.25)
     expect(status.month.owners.alice?.cost).toBe(0.25)
+    expect(status.total.entries).toBe(1)
+    expect(status.total.cost).toBe(0.25)
     expect(status.month.models[0]?.model).toBe("deepseek-v4")
     expect(status.month.models[0]?.modelName).toBe("DeepSeek V4.1 Flash 1017")
     expect(status.accounts[0]?.active).toBe(true)
@@ -264,6 +266,8 @@ describe("plugin integration", () => {
     status = JSON.parse(await readFile(join(dir, "status.json"), "utf8")) as Status
     expect(status.month.entries).toBe(4)
     expect(status.month.cost).toBeCloseTo(1.35, 10)
+    expect(status.total.entries).toBe(4)
+    expect(status.total.cost).toBeCloseTo(1.35, 10)
 
     quotaFirst = 100
     await Bun.sleep(1100)

@@ -122,6 +122,11 @@ export default Plugin.define({
               This month: {money(status()?.month.cost ?? 0)} list · {planValue(status()?.month.allowance ?? 0)} ·{" "}
               {status()?.month.entries ?? 0} req
             </div>
+            <div>
+              All time: {money(status()?.total?.cost ?? status()?.month.cost ?? 0)} list ·{" "}
+              {planValue(status()?.total?.allowance ?? status()?.month.allowance ?? 0)} ·{" "}
+              {status()?.total?.entries ?? status()?.month.entries ?? 0} req
+            </div>
           </div>
           <ModelSection title="Models today" models={status()?.today.models ?? []} />
           <ModelSection title="Models this month" models={status()?.month.models ?? []} />

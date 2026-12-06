@@ -39,7 +39,8 @@ export async function readUsageEntries(directory: string, filter: ClearFilter = 
   return entries.sort((left, right) => left.ts - right.ts)
 }
 
-export async function clearUsage(directory: string, filter: ClearFilter): Promise<ClearResult> {
+export async function clearUsage(directory: string, filter: ClearFilter, lifetimeFile?: string): Promise<ClearResult> {
+  if (filter.all && lifetimeFile) await unlink(lifetimeFile).catch(() => {})
   let names: string[]
   try {
     names = await readdir(directory)

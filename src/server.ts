@@ -12,7 +12,7 @@ import { startDashboard, type Dashboard } from "./dashboard"
 import { ensureDir, readJson, withLock, writeJsonAtomic } from "./fs-utils"
 import { resolveOwner } from "./identity"
 import { resolveMachine } from "./machine"
-import { aggregateUsage, applyEntry, dayKey, monthKey, normalizeTokens, pruneUsage, recordUsage } from "./ledger"
+import { aggregateUsage, applyEntry, dayKey, monthKey, normalizeTokens, pruneUsage, recordUsage, totalUsage } from "./ledger"
 import { fetchQuota, limitingReset, nextReset, quotaFresh } from "./quota"
 import { selectAccount } from "./selection"
 import { appendSwitch, buildStatus, readSwitches, writeStatus } from "./status"
@@ -193,11 +193,12 @@ export default {
 
     async function loadAggregates() {
       const now = Date.now()
-      const [today, month] = await Promise.all([
+      const [today, month, total] = await Promise.all([
         aggregateUsage(files.events, { day: dayKey(now) }),
         aggregateUsage(files.events, { month: monthKey(now) }),
+        totalUsage(files.events, files.lifetime),
       ])
-      return { at: now, day: dayKey(now), monthKey: monthKey(now), today, month }
+      return { at: now, day: dayKey(now), monthKey: monthKey(now), today, month, total }
     }
 
     async function loadPricing(force = false) {
@@ -257,6 +258,7 @@ export default {
         cooldowns,
         today: aggregates.today,
         month: aggregates.month,
+        total: aggregates.total,
         switches,
         ...(dashboardRef.value ? { dashboard: { url: dashboardRef.value.url, port: dashboardRef.value.port } } : {}),
         threshold: config.switchAtPercent,
@@ -734,6 +736,7 @@ export default {
       } else {
         applyEntry(aggregates.today, entry)
         applyEntry(aggregates.month, entry)
+        applyEntry(aggregates.total, entry)
       }
       scheduleStatus()
     }
@@ -791,7 +794,7 @@ export default {
             await writeCurrentStatus()
           },
           clear: async (filter) => {
-            const result = await clearUsage(files.events, filter)
+            const result = await clearUsage(files.events, filter, files.lifetime)
             aggregates = await loadAggregates()
             await writeCurrentStatus()
             return result
@@ -818,7 +821,8 @@ export default {
 
     try {
       await loadPricing()
-      await pruneUsage(files.events).catch(() => {})
+      await pruneUsage(files.events, 120, files.lifetime).catch(() => {})
+      aggregates = await loadAggregates()
       await reloadAccounts()
       if (accounts.length === 0) logger.warn("no OpenCode Go connections found yet")
       await registerHooks()

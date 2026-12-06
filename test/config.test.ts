@@ -40,6 +40,7 @@ describe("portable paths", () => {
   test("paths are rooted at the data directory", () => {
     const result = paths("/data")
     expect(result.status).toBe("/data/status.json")
+    expect(result.lifetime).toBe("/data/lifetime.json")
     expect(result.events).toBe("/data/events")
   })
 

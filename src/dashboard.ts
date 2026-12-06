@@ -263,6 +263,7 @@ function render(status) {
     ["Month list", money(status.month.cost), plural(status.month.entries, "request")],
     ["Month plan", status.month.allowance > 0 ? money(status.month.allowance) : "n/a", "OpenCode Go allowance"],
     ["Today", money(status.today.cost), plural(status.today.entries, "request")],
+    ["All time", money(status.total.cost), plural(status.total.entries, "request")],
     ["Active account", active ? active.label : "none", active ? active.keyHint : "add an account"],
   ].map(([label, value, note]) => '<div class="stat"><div class="label">' + label + '</div><div class="value">' + escapeHTML(value) + '</div><div class="note">' + escapeHTML(note) + '</div></div>').join("");
 

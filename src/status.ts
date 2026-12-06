@@ -24,6 +24,7 @@ export interface StatusInput {
   cooldowns: CooldownCache
   today: Aggregate
   month: Aggregate
+  total?: Aggregate
   switches: SwitchEntry[]
   dashboard?: { url: string; port: number }
   threshold: number
@@ -37,6 +38,7 @@ export function buildStatus(input: StatusInput): Status {
     if (!account) return []
     const today = input.today.accounts[id] ?? emptyUsage()
     const month = input.month.accounts[id] ?? emptyUsage()
+    const total = (input.total ?? input.month).accounts[id] ?? emptyUsage()
     const cooldownUntil = input.cooldowns.accounts[id] ?? null
     return [
       {
@@ -51,6 +53,7 @@ export function buildStatus(input: StatusInput): Status {
         quota: input.quotas.accounts[id] ?? null,
         today: { cost: today.cost, tokens: today.tokens, allowance: today.allowance },
         month: { cost: month.cost, tokens: month.tokens, allowance: month.allowance },
+        total: { cost: total.cost, tokens: total.tokens, allowance: total.allowance },
       },
     ]
   })
@@ -65,6 +68,7 @@ export function buildStatus(input: StatusInput): Status {
     accounts,
     today: input.today,
     month: input.month,
+    total: input.total ?? input.month,
     switches: input.switches.slice(-10).reverse(),
     ...(input.dashboard ? { dashboard: input.dashboard } : {}),
     ...(input.lastError ? { lastError: input.lastError } : {}),
@@ -158,6 +162,9 @@ export function formatStatusTable(status: Status): string {
       `This month: ${money(status.month.cost)} list · ${planText(status.month.allowance)} · ${tokensText(status.month.tokens)} · ${status.month.entries} request(s)`,
     )
   }
+  lines.push(
+    `All time: ${money(status.total.cost)} list · ${planText(status.total.allowance)} · ${tokensText(status.total.tokens)} · ${status.total.entries} request(s)`,
+  )
   const modelSections: Array<readonly [string, ModelUsage[]]> = identical
     ? [["Models this month", status.month.models]]
     : [

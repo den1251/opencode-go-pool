@@ -24,7 +24,7 @@ Requires OpenCode 2.x. The Desktop panel requires an OpenCode Desktop build with
 
 Run `/go-pool` in a session, or open the command palette and choose **Go pool usage**.
 
-The dialog shows account quotas, today and month totals, and per-model requests, tokens, list cost and Go plan usage.
+The dialog shows account quotas, today, this month and all-time totals, and per-model requests, tokens, list cost and Go plan usage.
 
 ### OpenCode Desktop
 
@@ -38,7 +38,8 @@ The **Go Pool** side panel shows the same data and has a **Refresh** button. It 
 
 - Rotates between OpenCode Go accounts in a persistent order: one account is used until its Go allowance is drained, then the next.
 - Reads the account-level usage percentage from OpenCode's Go API: `GET https://opencode.ai/zen/go/v1/usage` (`rolling` / `weekly` / `monthly`, each with `status`, `percent`, `resetsAt`).
-- Tracks local tokens and cost per person, per account and per model. Usage is stored only on the machine where the plugin runs.
+- Tracks local tokens and cost per person, per account and per model, including an all-time total.
+- Usage is stored only on the machine where the plugin runs.
 - Shows account quota and local usage in the OpenCode CLI and Desktop.
 - Shows every model separately, with requests, input/output tokens, list cost and Go plan usage.
 
@@ -133,13 +134,14 @@ accounts.json     persistent account order and active account
 quota.json        last quota response per account
 cooldown.json     429 cooldowns
 events/           one JSON file per usage event
+lifetime.json     archived totals for events older than the retention window
 machine.json      stable machine ID
 dashboard.json    dashboard URL/token/pid
 plugin.log        plugin log
 switches.json     recent account switches
 ```
 
-All files are created with owner-only permissions. Events older than 120 days are pruned at startup. Clearing local usage never changes the account's Go quota.
+All files are created with owner-only permissions. Events older than 120 days are pruned at startup; their totals are merged into `lifetime.json` first, so all-time totals survive pruning. Clearing all local usage removes both the event files and the lifetime archive, and never changes the account's Go quota.
 
 ## How it works
 
